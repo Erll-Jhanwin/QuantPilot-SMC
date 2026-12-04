@@ -1,0 +1,34 @@
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field
+
+class Settings(BaseSettings):
+    app_env: str = "development"
+    starting_balance: float = Field(100.0, gt=0)
+    risk_per_trade: float = Field(0.01, gt=0, le=0.02)
+    max_open_positions: int = Field(5, ge=1, le=5)
+    daily_loss_limit: float = Field(0.02, gt=0, le=0.02)
+    leverage: float = Field(5.0, ge=1, le=5)
+    timeframe: str = "5m"
+    poll_seconds: int = 15
+    taker_fee_rate: float = 0.0005
+    sl_atr_multiplier: float = 1.2
+    risk_reward: float = 3.0
+    database_url: str = "sqlite:///./quantpilot.db"
+    trading_mode: str = "PAPER"  # PAPER or VST; live trading is deliberately unsupported
+    enable_vst_orders: bool = False
+    max_trades_per_day: int = Field(10, ge=1, le=10)
+    min_signal_score: int = Field(75, ge=60, le=100)
+    bingx_api_key: str = ""
+    bingx_secret_key: str = ""
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+settings = Settings()
+# Supported BingX USDT-M perpetual markets (20 total).
+SYMBOLS = [
+    "BTC-USDT", "ETH-USDT", "SOL-USDT", "XRP-USDT", "BNB-USDT",
+    "DOGE-USDT", "ADA-USDT", "AVAX-USDT", "LINK-USDT", "DOT-USDT",
+    "LTC-USDT", "BCH-USDT", "TRX-USDT", "SUI-USDT",
+    "APT-USDT", "NEAR-USDT", "ARB-USDT", "OP-USDT", "ATOM-USDT", "FIL-USDT",
+]
+MAX_SYMBOLS = 20
+assert len(SYMBOLS) <= MAX_SYMBOLS

@@ -69,3 +69,29 @@ def test_session_store_outage_is_not_reported_as_logout(monkeypatch):
 
     assert response.status_code == 503
     assert response.json() == {"detail": "Authentication service temporarily unavailable"}
+
+
+def test_https_proxy_uses_secure_cross_site_session_cookie(monkeypatch):
+    monkeypatch.setattr(main.settings, "admin_username", SecretStr("private-user"))
+    monkeypatch.setattr(main.settings, "admin_password", SecretStr("private-password"))
+    saved_settings = {}
+    monkeypatch.setattr(main.storage, "get_setting", lambda key, default: saved_settings.get(key, default))
+    monkeypatch.setattr(main.storage, "set_setting", lambda key, value: saved_settings.__setitem__(key, value))
+    client = TestClient(main.app, base_url="https://api.test")
+
+    response = client.post(
+        "/api/auth/login",
+        json={"username": "private-user", "password": "private-password"},
+        headers={"x-forwarded-proto": "https"},
+    )
+
+    cookie = response.headers["set-cookie"].lower()
+    assert response.status_code == 200
+    assert "secure" in cookie
+    assert "samesite=none" in cookie
+    assert "httponly" in cookie
+    assert client.get("/api/auth/session").json()["authenticated"]
+    logout = client.post("/api/auth/logout")
+    assert logout.status_code == 200
+    assert "secure" in logout.headers["set-cookie"].lower()
+    assert client.get("/api/auth/session").json()["authenticated"] is False

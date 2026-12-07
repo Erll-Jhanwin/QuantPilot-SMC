@@ -23,6 +23,11 @@ PUBLIC_AUTH_PATHS={"/api/auth/login","/api/auth/session"}
 def auth_configured() -> bool:
     return bool(settings.admin_username.get_secret_value() and settings.admin_password.get_secret_value())
 
+def session_cookie_options(request:Request) -> dict:
+    forwarded_proto=request.headers.get("x-forwarded-proto","").split(",",1)[0].strip().lower()
+    secure=(request.url.scheme=="https" or forwarded_proto=="https" or settings.app_env.lower() in {"production","prod"})
+    return {"httponly":True,"secure":secure,"samesite":"none" if secure else "lax","path":"/"}
+
 def session_digest(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
@@ -154,7 +159,7 @@ async def auth_session(request:Request):
     return {"authenticated":authenticated,"configured":auth_configured()}
 
 @app.post('/api/auth/login')
-async def login(body:LoginRequest, response:Response):
+async def login(body:LoginRequest, request:Request, response:Response):
     if not auth_configured():
         raise HTTPException(503,"Admin credentials are not configured on the backend")
     username_ok=hmac.compare_digest(body.username,settings.admin_username.get_secret_value())
@@ -168,8 +173,7 @@ async def login(body:LoginRequest, response:Response):
         storage.set_setting('auth_sessions', sorted(active_sessions))
     except Exception:
         raise HTTPException(503,"Authentication service temporarily unavailable")
-    secure=settings.app_env.lower() in {"production","prod"}
-    response.set_cookie(SESSION_COOKIE,token,httponly=True,secure=secure,samesite="none" if secure else "lax",path="/")
+    response.set_cookie(SESSION_COOKIE,token,**session_cookie_options(request))
     return {"authenticated":True}
 
 @app.post('/api/auth/logout')
@@ -183,8 +187,7 @@ async def logout(request:Request):
         except Exception:
             raise HTTPException(503,"Authentication service temporarily unavailable")
     response=JSONResponse({"authenticated":False})
-    secure=settings.app_env.lower() in {"production","prod"}
-    response.delete_cookie(SESSION_COOKIE,path="/",secure=secure,httponly=True,samesite="none" if secure else "lax")
+    response.delete_cookie(SESSION_COOKIE,**session_cookie_options(request))
     return response
 
 class RiskUpdate(BaseModel):

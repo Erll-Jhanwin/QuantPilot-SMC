@@ -1,5 +1,8 @@
+# Local environment files can contain administrator and exchange credentials.
 .env
-.env.example
+**/.env
+!.env.example
+!**/.env.example
 .venv/
 __pycache__/
 *.py[cod]

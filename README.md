@@ -44,7 +44,8 @@ The current paper execution enters at the latest closed-candle price after the r
 ## Included features
 
 - FastAPI backend with health/status, market, signals, risk, positions, trades, equity, backtest, and WebSocket endpoints.
-- React + Vite responsive dashboard with overview, strategy signals, charts, risk controls, trade history, and VST testnet panel.
+- React + Vite responsive dashboard with a username/password login, logout, overview, strategy signals, charts, risk controls, trade history, and VST testnet panel.
+- Backend-enforced authentication for dashboard API and WebSocket access, using an HttpOnly session cookie and server-side session records.
 - BingX public candle data for 1H, 15M, and 5M intervals.
 - Supabase PostgreSQL persistence for account state, positions, trades, equity, and settings (with SQLite fallback).
 - Paper broker with fee-adjusted P&L, structural stop/target values, leverage cap, daily trade cap, and daily loss guard.
@@ -133,9 +134,11 @@ npm run dev
 
 ## Configuration
 
-Edit `backend/.env` (never commit secrets):
+Edit `backend/.env` (never commit secrets). Set a unique administrator username and a strong password before starting the backend:
 
 ```dotenv
+ADMIN_USERNAME=your-private-admin-name
+ADMIN_PASSWORD=replace-with-a-long-unique-password
 STARTING_BALANCE=100
 RISK_PER_TRADE=0.01
 RISK_REWARD=3.0
@@ -150,6 +153,8 @@ TAKER_FEE_RATE=0.0005
 ENABLE_VST_ORDERS=false
 ```
 
+The frontend never receives these values. The backend returns an error for all dashboard API access without a valid login. Session records survive backend restarts and are revoked when you log out. For HTTPS deployments, set `APP_ENV=production` so the session cookie uses the Secure and cross-site cookie settings; update `CORS_ORIGINS` to the exact frontend origin.
+
 If you already have a `backend/.env` file, change `MAX_OPEN_POSITIONS` to `5` and restart the backend. The app also upgrades an older saved dashboard limit to five on startup.
 
 The bot is paper-only by default. Do not set exchange credentials unless you are intentionally configuring the VST demo panel. Never use production keys. Do not enable VST order placement until you understand the testnet behavior and have manually reviewed the order ticket.
@@ -158,6 +163,9 @@ The bot is paper-only by default. Do not set exchange credentials unless you are
 
 | Method | Endpoint | Purpose |
 |---|---|---|
+| GET | `/api/auth/session` | Check whether the browser has an active session |
+| POST | `/api/auth/login` | Validate administrator credentials and start a session |
+| POST | `/api/auth/logout` | Revoke the current session |
 | GET | `/api/health` | Health and safety mode |
 | GET | `/api/status` | Account, signals, positions, trades |
 | GET | `/api/market` | Latest cached 5M candles and indicators |

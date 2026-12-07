@@ -1,9 +1,10 @@
-import asyncio, json
+import asyncio, hashlib, hmac, json, secrets
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, Field, SecretStr
 from .config import settings, SYMBOLS
 from .market import fetch_klines, close_client as close_market_client
 from .strategy import analyze, analyze_smc, enrich
@@ -14,7 +15,23 @@ from .vst import vst
 
 state={"running":False,"last_cycle":None,"errors":[],"signals":{},"mode":"PAPER"}
 prices={}; market_cache={}; last_entry_candle={}; bot_task=None; clients:set[WebSocket]=set()
+sessions:set[str]=set()
 risk={"risk_per_trade":settings.risk_per_trade,"max_open_positions":settings.max_open_positions,"daily_loss_limit":settings.daily_loss_limit,"leverage":settings.leverage,"sl_atr_multiplier":settings.sl_atr_multiplier,"risk_reward":settings.risk_reward,"taker_fee_rate":settings.taker_fee_rate,"max_trades_per_day":settings.max_trades_per_day,"min_signal_score":settings.min_signal_score}
+
+SESSION_COOKIE="quantpilot_session"
+PUBLIC_AUTH_PATHS={"/api/auth/login","/api/auth/session"}
+
+def auth_configured() -> bool:
+    return bool(settings.admin_username.get_secret_value() and settings.admin_password.get_secret_value())
+
+def session_digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+def has_session(token: str | None) -> bool:
+    if not token:
+        return False
+    digest=session_digest(token)
+    return any(hmac.compare_digest(digest, active) for active in sessions)
 
 async def snapshot():
     unrealized=broker.unrealized(prices); equity=broker.equity(prices)
@@ -70,6 +87,9 @@ async def runner():
 @asynccontextmanager
 async def lifespan(app:FastAPI):
     storage.init_db()
+    saved_sessions=storage.get_setting('auth_sessions', [])
+    sessions.clear()
+    sessions.update(value for value in saved_sessions if isinstance(value,str))
     # One-time migration: raise legacy 1/2-position defaults to five without
     # overwriting a user's later, intentional risk-control adjustment.
     if not storage.get_setting('max_open_positions_v5_migrated', False):
@@ -97,7 +117,56 @@ async def lifespan(app:FastAPI):
     await close_market_client()
     storage.close_db()
 app=FastAPI(title='QuantPilot BingX Futures Bot',version='2.2.0',lifespan=lifespan)
+@app.middleware("http")
+async def require_dashboard_auth(request: Request, call_next):
+    path=request.url.path
+    protected_path=(path.startswith("/api/") and path not in PUBLIC_AUTH_PATHS) or path in {"/docs","/redoc","/openapi.json"}
+    if protected_path and request.method != "OPTIONS":
+        if not has_session(request.cookies.get(SESSION_COOKIE)):
+            return JSONResponse({"detail":"Authentication required"}, status_code=401)
+        origin=request.headers.get("origin")
+        if request.method in {"POST","PUT","PATCH","DELETE"} and origin:
+            allowed={value.rstrip("/") for value in settings.parsed_cors_origins}
+            if origin.rstrip("/") not in allowed:
+                return JSONResponse({"detail":"Request origin is not allowed"}, status_code=403)
+    return await call_next(request)
+
+# Keep CORS outside the auth middleware so browsers can read 401 responses.
 app.add_middleware(CORSMiddleware,allow_origins=settings.parsed_cors_origins,allow_credentials=True,allow_methods=['*'],allow_headers=['*'])
+
+class LoginRequest(BaseModel):
+    username: str
+    password: SecretStr
+
+@app.get('/api/auth/session')
+async def auth_session(request:Request):
+    return {"authenticated":has_session(request.cookies.get(SESSION_COOKIE)),"configured":auth_configured()}
+
+@app.post('/api/auth/login')
+async def login(body:LoginRequest, response:Response):
+    if not auth_configured():
+        raise HTTPException(503,"Admin credentials are not configured on the backend")
+    username_ok=hmac.compare_digest(body.username,settings.admin_username.get_secret_value())
+    password_ok=hmac.compare_digest(body.password.get_secret_value(),settings.admin_password.get_secret_value())
+    if not (username_ok and password_ok):
+        raise HTTPException(401,"Invalid username or password")
+    token=secrets.token_urlsafe(32)
+    sessions.add(session_digest(token))
+    storage.set_setting('auth_sessions', sorted(sessions))
+    secure=settings.app_env.lower() in {"production","prod"}
+    response.set_cookie(SESSION_COOKIE,token,httponly=True,secure=secure,samesite="none" if secure else "lax",path="/")
+    return {"authenticated":True}
+
+@app.post('/api/auth/logout')
+async def logout(request:Request):
+    token=request.cookies.get(SESSION_COOKIE)
+    if token:
+        sessions.discard(session_digest(token))
+        storage.set_setting('auth_sessions', sorted(sessions))
+    response=JSONResponse({"authenticated":False})
+    secure=settings.app_env.lower() in {"production","prod"}
+    response.delete_cookie(SESSION_COOKIE,path="/",secure=secure,httponly=True,samesite="none" if secure else "lax")
+    return response
 
 class RiskUpdate(BaseModel):
     risk_per_trade:float|None=Field(None,gt=0,le=0.02)
@@ -218,6 +287,9 @@ async def vst_order(body:VSTOrder):
     except Exception as e: raise HTTPException(400,str(e))
 @app.websocket('/ws')
 async def websocket_endpoint(ws:WebSocket):
+    if not has_session(ws.cookies.get(SESSION_COOKIE)):
+        await ws.close(code=4401,reason="Authentication required")
+        return
     await ws.accept(); clients.add(ws)
     try:
         await ws.send_json(await snapshot())

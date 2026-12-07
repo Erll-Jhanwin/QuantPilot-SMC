@@ -1,6 +1,6 @@
 from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import Field
+from pydantic import Field, SecretStr
 
 _ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 
@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     min_signal_score: int = Field(75, ge=60, le=100)
     bingx_api_key: str = ""
     bingx_secret_key: str = ""
+    admin_username: SecretStr = SecretStr("")
+    admin_password: SecretStr = SecretStr("")
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     model_config = SettingsConfigDict(env_file=(_ENV_FILE, ".env"), extra="ignore")
 

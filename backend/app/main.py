@@ -5,7 +5,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from .config import settings, SYMBOLS
-from .market import fetch_klines
+from .market import fetch_klines, close_client as close_market_client
 from .strategy import analyze, analyze_smc, enrich
 from .paper import broker
 from . import storage
@@ -18,7 +18,14 @@ risk={"risk_per_trade":settings.risk_per_trade,"max_open_positions":settings.max
 
 async def snapshot():
     unrealized=broker.unrealized(prices); equity=broker.equity(prices)
-    return {"running":state['running'],"last_cycle":state['last_cycle'],"errors":state['errors'][-8:],"signals":state['signals'],"prices":prices,"balance":broker.balance,"equity":equity,"unrealized_pnl":unrealized,"positions":[p.__dict__ for p in broker.positions],"trades":storage.get_trades(100),"paper_mode":True,"mode":state['mode'],"risk":risk,"symbols":SYMBOLS,"trades_today":broker.trades_today,"max_trades_per_day":settings.max_trades_per_day}
+    broker._roll_day()
+    risk_snapshot={**risk,"trades_today":broker.trades_today,"daily_realized_pnl":broker.realized_today,"daily_loss_limit_cash":settings.starting_balance*risk['daily_loss_limit'],"open_positions":len(broker.positions),"max_open_positions":risk['max_open_positions'],"risk_status":"BLOCKED" if broker.realized_today<=-(settings.starting_balance*risk['daily_loss_limit']) else "NORMAL"}
+    market={}
+    for symbol, frame in market_cache.items():
+        if frame is not None and not frame.empty:
+            enriched=enrich(frame).tail(120)
+            market[symbol]=json.loads(enriched.to_json(orient='records'))
+    return {"running":state['running'],"last_cycle":state['last_cycle'],"errors":state['errors'][-8:],"signals":state['signals'],"prices":prices,"balance":broker.balance,"equity":equity,"unrealized_pnl":unrealized,"positions":[p.__dict__ for p in broker.positions],"trades":storage.get_trades(100),"equity_history":storage.get_equity(500),"market":market,"paper_mode":True,"mode":state['mode'],"risk":risk_snapshot,"symbols":SYMBOLS,"trades_today":broker.trades_today,"max_trades_per_day":settings.max_trades_per_day}
 async def broadcast():
     msg=await snapshot(); dead=[]
     for ws in list(clients):
@@ -48,7 +55,7 @@ async def cycle():
     storage.save_equity(broker.balance,broker.equity(prices),broker.unrealized(prices)); await broadcast()
 
 async def runner():
-    while state['running']:
+    while True:
         await cycle(); await asyncio.sleep(max(15,settings.poll_seconds))
 
 @asynccontextmanager
@@ -70,9 +77,12 @@ async def lifespan(app:FastAPI):
     broker.restore()
     for symbol in SYMBOLS:
         last_entry_candle[symbol]=storage.get_setting('last_entry_'+symbol,None)
+    global bot_task
+    bot_task=asyncio.create_task(runner())
     yield
     state['running']=False
     if bot_task and not bot_task.done(): bot_task.cancel()
+    await close_market_client()
     storage.close_db()
 app=FastAPI(title='QuantPilot BingX Futures Bot',version='2.2.0',lifespan=lifespan)
 app.add_middleware(CORSMiddleware,allow_origins=settings.parsed_cors_origins,allow_credentials=True,allow_methods=['*'],allow_headers=['*'])
@@ -96,30 +106,30 @@ async def health(): return {"ok":True,"mode":"PAPER","vst_configured":vst.config
 async def status(): return await snapshot()
 @app.get('/api/market')
 async def market():
+    # Serve the most recent scan cache instead of issuing one exchange request per pair.
+    missing=[s for s in SYMBOLS if s not in market_cache]
+    if missing:
+        frames=await asyncio.gather(*(fetch_klines(s,settings.timeframe,500) for s in missing),return_exceptions=True)
+        for symbol, frame in zip(missing,frames):
+            if not isinstance(frame,Exception): market_cache[symbol]=frame
     out={}
     for symbol in SYMBOLS:
-        try:
-            df=market_cache.get(symbol)
-            if df is None: df=await fetch_klines(symbol,settings.timeframe,100)
-            enriched=enrich(df).tail(100).copy()
-            out[symbol]=json.loads(enriched.to_json(orient='records'))
-        except Exception as e: out[symbol]={"error":str(e)}
+        frame=market_cache.get(symbol)
+        if frame is not None:
+            out[symbol]=json.loads(enrich(frame).tail(120).to_json(orient='records'))
     return out
 @app.get('/api/market/{symbol}/detail')
 async def market_detail(symbol:str):
     if symbol not in SYMBOLS:
         raise HTTPException(400,'Unsupported symbol')
     try:
-        df_1h,df_15m,df_5m=await asyncio.gather(
-            fetch_klines(symbol,'1h',300),
-            fetch_klines(symbol,'15m',300),
-            fetch_klines(symbol,'5m',500),
-        )
-        signal=analyze_smc(df_1h,df_15m,df_5m,settings.min_signal_score,risk['risk_reward'])
-        market_cache[symbol]=df_5m
-        if signal.get('price') is not None:
-            prices[symbol]=signal['price']
-        state['signals'][symbol]=signal
+        df_5m=market_cache.get(symbol)
+        signal=state['signals'].get(symbol)
+        if df_5m is None or signal is None:
+            df_1h,df_15m,df_5m=await asyncio.gather(fetch_klines(symbol,'1h',300),fetch_klines(symbol,'15m',300),fetch_klines(symbol,'5m',500))
+            signal=analyze_smc(df_1h,df_15m,df_5m,settings.min_signal_score,risk['risk_reward'])
+            market_cache[symbol]=df_5m; state['signals'][symbol]=signal
+            if signal.get('price') is not None: prices[symbol]=signal['price']
         candles=enrich(df_5m).tail(120)
         return {'symbol':symbol,'signal':signal,'price':prices.get(symbol),
                 'candles':json.loads(candles.to_json(orient='records')),
@@ -130,9 +140,8 @@ async def market_detail(symbol:str):
 
 @app.post('/api/bot/start')
 async def start_bot():
-    global bot_task
     if not state['running']:
-        state['running']=True; bot_task=asyncio.create_task(runner())
+        state['running']=True
     return {"running":True,"mode":state['mode'],"trades_today":broker.trades_today,"max_trades_per_day":settings.max_trades_per_day}
 @app.post('/api/bot/stop')
 async def stop_bot(): state['running']=False; return {"running":False,"mode":state['mode'],"trades_today":broker.trades_today,"max_trades_per_day":settings.max_trades_per_day}

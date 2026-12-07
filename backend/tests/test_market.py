@@ -1,0 +1,138 @@
+import asyncio
+import time
+import httpx
+import pytest
+
+from app import market
+
+
+def _kline_rows(count: int = 5):
+    return [
+        {
+            "time": 1700000000000 + i * 300000,
+            "open": 50000.0 + i,
+            "high": 50010.0 + i,
+            "low": 49990.0 + i,
+            "close": 50005.0 + i,
+            "volume": 100.0 + i,
+        }
+        for i in range(count)
+    ]
+
+
+def test_fetch_klines_retries_on_100410_and_succeeds(monkeypatch):
+    market.clear_cache()
+    calls = 0
+
+    async def fake_sleep(_):
+        return None
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            return httpx.Response(200, json={"code": 100410, "msg": "请稍后重试"})
+        return httpx.Response(200, json={"code": 0, "data": _kline_rows(5)})
+
+    monkeypatch.setattr(market.asyncio, "sleep", fake_sleep)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        market._clients[loop] = client
+        try:
+            df = await market.fetch_klines("BTC-USDT", "5m", 500)
+            assert len(df) == 5
+            assert calls == 3
+        finally:
+            await market.close_client()
+
+    asyncio.run(run())
+
+
+def test_fetch_klines_coalesces_concurrent_calls_and_uses_ttl_cache():
+    market.clear_cache()
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json={"code": 0, "data": _kline_rows(4)})
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        market._clients[loop] = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            d1, d2, d3 = await asyncio.gather(
+                market.fetch_klines("ETH-USDT", "5m", 500),
+                market.fetch_klines("ETH-USDT", "5m", 500),
+                market.fetch_klines("ETH-USDT", "5m", 500),
+            )
+            assert len(d1) == len(d2) == len(d3) == 4
+            assert calls == 1
+            # Subsequent call within TTL hits cache without an HTTP request
+            d4 = await market.fetch_klines("ETH-USDT", "5m", 500)
+            assert len(d4) == 4
+            assert calls == 1
+        finally:
+            await market.close_client()
+
+    asyncio.run(run())
+
+
+def test_fetch_klines_falls_back_to_recent_cache_when_100410_persists(monkeypatch):
+    market.clear_cache()
+    calls = 0
+
+    async def fake_sleep(_):
+        return None
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(200, json={"code": 0, "data": _kline_rows(6)})
+        return httpx.Response(200, json={"code": 100410, "msg": "请稍后重试"})
+
+    monkeypatch.setattr(market.asyncio, "sleep", fake_sleep)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        market._clients[loop] = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            fresh = await market.fetch_klines("SOL-USDT", "5m", 500)
+            assert len(fresh) == 6
+            # Expire fresh TTL while keeping entry within STALE_FALLBACK_SECONDS
+            key = ("SOL-USDT", "5m", 500)
+            ts, df = market._cache[key]
+            market._cache[key] = (ts - 20.0, df)
+
+            fallback = await market.fetch_klines("SOL-USDT", "5m", 500)
+            assert len(fallback) == 6
+            assert calls == 1 + market.MAX_ATTEMPTS
+        finally:
+            await market.close_client()
+
+    asyncio.run(run())
+
+
+def test_fetch_klines_raises_immediately_on_non_retryable_error():
+    market.clear_cache()
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json={"code": 100001, "msg": "Invalid symbol"})
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        market._clients[loop] = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            with pytest.raises(RuntimeError, match="100001"):
+                await market.fetch_klines("BAD-USDT", "5m", 500)
+            assert calls == 1
+        finally:
+            await market.close_client()
+
+    asyncio.run(run())

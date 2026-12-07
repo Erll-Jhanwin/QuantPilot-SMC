@@ -15,7 +15,6 @@ from .vst import vst
 
 state={"running":False,"last_cycle":None,"errors":[],"signals":{},"mode":"PAPER"}
 prices={}; market_cache={}; last_entry_candle={}; bot_task=None; clients:set[WebSocket]=set()
-sessions:set[str]=set()
 risk={"risk_per_trade":settings.risk_per_trade,"max_open_positions":settings.max_open_positions,"daily_loss_limit":settings.daily_loss_limit,"leverage":settings.leverage,"sl_atr_multiplier":settings.sl_atr_multiplier,"risk_reward":settings.risk_reward,"taker_fee_rate":settings.taker_fee_rate,"max_trades_per_day":settings.max_trades_per_day,"min_signal_score":settings.min_signal_score}
 
 SESSION_COOKIE="quantpilot_session"
@@ -27,11 +26,18 @@ def auth_configured() -> bool:
 def session_digest(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
+def stored_session_digests() -> set[str]:
+    saved=storage.get_setting('auth_sessions', [])
+    if not isinstance(saved,list):
+        return set()
+    return {value for value in saved if isinstance(value,str)}
+
 def has_session(token: str | None) -> bool:
     if not token:
         return False
     digest=session_digest(token)
-    return any(hmac.compare_digest(digest, active) for active in sessions)
+    active_sessions=stored_session_digests()
+    return any(hmac.compare_digest(digest, active) for active in active_sessions)
 
 async def snapshot():
     unrealized=broker.unrealized(prices); equity=broker.equity(prices)
@@ -87,9 +93,6 @@ async def runner():
 @asynccontextmanager
 async def lifespan(app:FastAPI):
     storage.init_db()
-    saved_sessions=storage.get_setting('auth_sessions', [])
-    sessions.clear()
-    sessions.update(value for value in saved_sessions if isinstance(value,str))
     # One-time migration: raise legacy 1/2-position defaults to five without
     # overwriting a user's later, intentional risk-control adjustment.
     if not storage.get_setting('max_open_positions_v5_migrated', False):
@@ -122,7 +125,11 @@ async def require_dashboard_auth(request: Request, call_next):
     path=request.url.path
     protected_path=(path.startswith("/api/") and path not in PUBLIC_AUTH_PATHS) or path in {"/docs","/redoc","/openapi.json"}
     if protected_path and request.method != "OPTIONS":
-        if not has_session(request.cookies.get(SESSION_COOKIE)):
+        try:
+            authenticated=has_session(request.cookies.get(SESSION_COOKIE))
+        except Exception:
+            return JSONResponse({"detail":"Authentication service temporarily unavailable"}, status_code=503)
+        if not authenticated:
             return JSONResponse({"detail":"Authentication required"}, status_code=401)
         origin=request.headers.get("origin")
         if request.method in {"POST","PUT","PATCH","DELETE"} and origin:
@@ -140,7 +147,11 @@ class LoginRequest(BaseModel):
 
 @app.get('/api/auth/session')
 async def auth_session(request:Request):
-    return {"authenticated":has_session(request.cookies.get(SESSION_COOKIE)),"configured":auth_configured()}
+    try:
+        authenticated=has_session(request.cookies.get(SESSION_COOKIE))
+    except Exception:
+        raise HTTPException(503,"Authentication service temporarily unavailable")
+    return {"authenticated":authenticated,"configured":auth_configured()}
 
 @app.post('/api/auth/login')
 async def login(body:LoginRequest, response:Response):
@@ -151,8 +162,12 @@ async def login(body:LoginRequest, response:Response):
     if not (username_ok and password_ok):
         raise HTTPException(401,"Invalid username or password")
     token=secrets.token_urlsafe(32)
-    sessions.add(session_digest(token))
-    storage.set_setting('auth_sessions', sorted(sessions))
+    try:
+        active_sessions=stored_session_digests()
+        active_sessions.add(session_digest(token))
+        storage.set_setting('auth_sessions', sorted(active_sessions))
+    except Exception:
+        raise HTTPException(503,"Authentication service temporarily unavailable")
     secure=settings.app_env.lower() in {"production","prod"}
     response.set_cookie(SESSION_COOKIE,token,httponly=True,secure=secure,samesite="none" if secure else "lax",path="/")
     return {"authenticated":True}
@@ -161,8 +176,12 @@ async def login(body:LoginRequest, response:Response):
 async def logout(request:Request):
     token=request.cookies.get(SESSION_COOKIE)
     if token:
-        sessions.discard(session_digest(token))
-        storage.set_setting('auth_sessions', sorted(sessions))
+        try:
+            active_sessions=stored_session_digests()
+            active_sessions.discard(session_digest(token))
+            storage.set_setting('auth_sessions', sorted(active_sessions))
+        except Exception:
+            raise HTTPException(503,"Authentication service temporarily unavailable")
     response=JSONResponse({"authenticated":False})
     secure=settings.app_env.lower() in {"production","prod"}
     response.delete_cookie(SESSION_COOKIE,path="/",secure=secure,httponly=True,samesite="none" if secure else "lax")
@@ -287,7 +306,12 @@ async def vst_order(body:VSTOrder):
     except Exception as e: raise HTTPException(400,str(e))
 @app.websocket('/ws')
 async def websocket_endpoint(ws:WebSocket):
-    if not has_session(ws.cookies.get(SESSION_COOKIE)):
+    try:
+        authenticated=has_session(ws.cookies.get(SESSION_COOKIE))
+    except Exception:
+        await ws.close(code=1013,reason="Authentication service temporarily unavailable")
+        return
+    if not authenticated:
         await ws.close(code=4401,reason="Authentication required")
         return
     await ws.accept(); clients.add(ws)

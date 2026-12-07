@@ -21,7 +21,7 @@ A local-first crypto futures research and paper-trading dashboard. This release 
 | Setup timeframe | 15M |
 | Entry timeframe | 5M |
 | Poll interval | 15 seconds |
-| Persistence | SQLite |
+| Persistence | Supabase PostgreSQL (SQLite fallback) |
 
 The paper broker sizes to the requested **net** loss after estimated entry and stop-exit fees, then solves the take-profit price for the requested net reward multiple (subject to the leverage cap). Risk sizing uses stop distance: `quantity = min((equity * risk_pct) / abs(entry - stop), (equity * leverage) / entry)`. Leverage limits notional exposure; it does not set the cash risk. Fees are charged in the paper broker. Funding and realistic order-book slippage are not yet modeled in the live paper loop.
 
@@ -46,7 +46,7 @@ The current paper execution enters at the latest closed-candle price after the r
 - FastAPI backend with health/status, market, signals, risk, positions, trades, equity, backtest, and WebSocket endpoints.
 - React + Vite responsive dashboard with overview, strategy signals, charts, risk controls, trade history, and VST testnet panel.
 - BingX public candle data for 1H, 15M, and 5M intervals.
-- SQLite persistence for account state, positions, trades, equity, and settings.
+- Supabase PostgreSQL persistence for account state, positions, trades, equity, and settings (with SQLite fallback).
 - Paper broker with fee-adjusted P&L, structural stop/target values, leverage cap, daily trade cap, and daily loss guard.
 - Historical backtest endpoint and summary metrics.
 - Tests for paper broker accounting, strategy response, and backtesting.
@@ -196,7 +196,7 @@ bingx-futures-bot/
 │   │   ├── paper.py         # Paper account and risk enforcement
 │   │   ├── market.py        # BingX public candles
 │   │   ├── backtest.py      # Historical simulation
-│   │   ├── storage.py       # SQLite persistence
+│   │   ├── storage.py       # PostgreSQL / SQLite persistence
 │   │   ├── config.py        # Runtime configuration
 │   │   └── vst.py           # Optional BingX VST adapter
 │   ├── tests/

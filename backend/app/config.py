@@ -1,5 +1,8 @@
+from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field
+
+_ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 
 class Settings(BaseSettings):
     app_env: str = "development"
@@ -20,7 +23,13 @@ class Settings(BaseSettings):
     min_signal_score: int = Field(75, ge=60, le=100)
     bingx_api_key: str = ""
     bingx_secret_key: str = ""
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    model_config = SettingsConfigDict(env_file=(_ENV_FILE, ".env"), extra="ignore")
+
+    @property
+    def parsed_cors_origins(self) -> list[str]:
+        origins = [o.strip().rstrip("/") for o in self.cors_origins.split(",") if o.strip()]
+        return origins or ["http://localhost:5173", "http://127.0.0.1:5173"]
 
 settings = Settings()
 # Supported BingX USDT-M perpetual markets (20 total).

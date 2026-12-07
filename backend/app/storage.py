@@ -1,60 +1,385 @@
-import sqlite3, json
-from pathlib import Path
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sqlite3
+import threading
+from urllib.parse import urlparse
+
+import psycopg
+from psycopg.rows import dict_row
+
 from .config import settings
 
-DB_PATH = settings.database_url.replace('sqlite:///','')
-Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True) if str(Path(DB_PATH).parent) not in ('','.') else None
+TRADE_KEYS = [
+    "id",
+    "symbol",
+    "side",
+    "entry",
+    "exit",
+    "quantity",
+    "stop_loss",
+    "take_profit",
+    "opened_at",
+    "closed_at",
+    "gross_pnl",
+    "entry_fee",
+    "exit_fee",
+    "net_pnl",
+    "reason",
+    "risk_amount",
+    "expected_profit",
+    "expected_loss",
+    "duration_seconds",
+    "entry_signal",
+    "exit_price",
+]
 
+DATABASE_URL = settings.database_url
+_INITIAL_DB_PATH = (
+    DATABASE_URL.removeprefix("sqlite:///")
+    if DATABASE_URL.startswith("sqlite:///")
+    else None
+)
+DB_PATH = _INITIAL_DB_PATH
+
+_pg_lock = threading.RLock()
+_pg_conn: psycopg.Connection | None = None
+_pg_dsn: str | None = None
+
+
+def _normalize_pg_url(url: str) -> str:
+    if url.startswith("postgres://"):
+        return "postgresql://" + url.removeprefix("postgres://")
+    return url
+
+
+def _resolve_backend() -> tuple[str, str]:
+    """Return ('sqlite', path) or ('postgres', dsn).
+
+    Tests monkeypatch storage.DB_PATH to an isolated temporary SQLite file;
+    honoring that override keeps unit tests offline while runtime uses DATABASE_URL.
+    """
+    if DB_PATH != _INITIAL_DB_PATH and DB_PATH is not None:
+        return "sqlite", str(DB_PATH)
+    url = (DATABASE_URL or "").strip()
+    if url.startswith("sqlite:///"):
+        return "sqlite", url.removeprefix("sqlite:///")
+    normalized = _normalize_pg_url(url)
+    if normalized.startswith("postgresql://"):
+        return "postgres", normalized
+    raise ValueError(f"Unsupported DATABASE_URL scheme: {url.split('://', 1)[0] if '://' in url else url}")
+
+
+def _sqlite_conn(db_path: str) -> sqlite3.Connection:
+    parent = Path(db_path).parent
+    if str(parent) not in ("", "."):
+        parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(db_path)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def _run_sqlite(target: str, fn):
+    c = _sqlite_conn(target)
+    try:
+        with c:
+            return fn(c)
+    finally:
+        c.close()
+
+
+def _pg_connect_kwargs(dsn: str) -> dict:
+    parsed = urlparse(dsn)
+    kwargs: dict = {
+        "row_factory": dict_row,
+        "prepare_threshold": None,
+        "connect_timeout": 15,
+    }
+    query_lower = (parsed.query or "").lower()
+    host = (parsed.hostname or "").lower()
+    if "sslmode=" not in query_lower and host not in ("localhost", "127.0.0.1", "::1", ""):
+        kwargs["sslmode"] = "require"
+    return kwargs
+
+
+def _get_pg_conn(dsn: str) -> psycopg.Connection:
+    global _pg_conn, _pg_dsn
+    if _pg_conn is not None and not _pg_conn.closed and not _pg_conn.broken and _pg_dsn == dsn:
+        return _pg_conn
+    if _pg_conn is not None and not _pg_conn.closed:
+        try:
+            _pg_conn.close()
+        except Exception:
+            pass
+    _pg_conn = psycopg.connect(dsn, **_pg_connect_kwargs(dsn))
+    _pg_dsn = dsn
+    return _pg_conn
+
+
+def close_db() -> None:
+    """Close any cached PostgreSQL connection cleanly."""
+    global _pg_conn, _pg_dsn
+    with _pg_lock:
+        if _pg_conn is not None and not _pg_conn.closed:
+            try:
+                _pg_conn.close()
+            except Exception:
+                pass
+        _pg_conn = None
+        _pg_dsn = None
+
+
+def _run_pg(fn):
+    """Execute fn(cur) inside a PostgreSQL transaction, reconnecting once if dropped."""
+    _, dsn = _resolve_backend()
+    with _pg_lock:
+        for attempt in range(2):
+            conn_obj = _get_pg_conn(dsn)
+            try:
+                with conn_obj.transaction():
+                    with conn_obj.cursor() as cur:
+                        return fn(cur)
+            except (psycopg.OperationalError, psycopg.InterfaceError):
+                close_db()
+                if attempt == 1:
+                    raise
+
+
+@contextmanager
 def conn():
-    c=sqlite3.connect(DB_PATH); c.row_factory=sqlite3.Row; return c
-
-def init_db():
-    with conn() as c:
-        c.execute('''CREATE TABLE IF NOT EXISTS trades (id INTEGER PRIMARY KEY, symbol TEXT, side TEXT, entry REAL, exit REAL, quantity REAL, stop_loss REAL, take_profit REAL, opened_at TEXT, closed_at TEXT, gross_pnl REAL, entry_fee REAL, exit_fee REAL, net_pnl REAL, reason TEXT, risk_amount REAL, expected_profit REAL, expected_loss REAL, duration_seconds REAL, entry_signal TEXT, exit_price REAL)''')
-        c.execute('''CREATE TABLE IF NOT EXISTS equity_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT, balance REAL, equity REAL, unrealized_pnl REAL)''')
-        c.execute('''CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)''')
-        c.execute('''CREATE TABLE IF NOT EXISTS open_positions (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)''')
-
-def save_trade(t):
-    keys=['id','symbol','side','entry','exit','quantity','stop_loss','take_profit','opened_at','closed_at','gross_pnl','entry_fee','exit_fee','net_pnl','reason','risk_amount','expected_profit','expected_loss','duration_seconds','entry_signal','exit_price']
-    with conn() as c:
-        c.execute(f"INSERT OR REPLACE INTO trades ({','.join(keys)}) VALUES ({','.join('?' for _ in keys)})",[t.get(k) for k in keys])
-
-def get_trades(limit=500):
-    with conn() as c: return [dict(r) for r in c.execute('SELECT * FROM trades ORDER BY closed_at DESC LIMIT ?', (limit,)).fetchall()]
-
-def save_equity(balance,equity,unrealized):
-    with conn() as c: c.execute('INSERT INTO equity_snapshots(created_at,balance,equity,unrealized_pnl) VALUES(?,?,?,?)',(datetime.now(timezone.utc).isoformat(),balance,equity,unrealized))
-
-def get_equity(limit=500):
-    with conn() as c: return [dict(r) for r in c.execute('SELECT * FROM equity_snapshots ORDER BY id DESC LIMIT ?', (limit,)).fetchall()][::-1]
-
-def get_setting(key,default):
-    with conn() as c:
-        r=c.execute('SELECT value FROM settings WHERE key=?',(key,)).fetchone()
-        return json.loads(r['value']) if r else default
-
-def set_setting(key,value):
-    with conn() as c: c.execute('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)',(key,json.dumps(value)))
+    """Return a SQLite connection when using SQLite (preserved for compatibility)."""
+    backend, target = _resolve_backend()
+    if backend != "sqlite":
+        raise RuntimeError("Direct conn() is only supported for SQLite backends")
+    c = _sqlite_conn(target)
+    try:
+        with c:
+            yield c
+    finally:
+        c.close()
 
 
-def save_account(balance, realized_today, day):
-    set_setting('account_state', {'balance': balance, 'realized_today': realized_today, 'day': day.isoformat()})
+def init_db() -> None:
+    backend, target = _resolve_backend()
+    if backend == "postgres":
+        def _init(cur):
+            cur.execute(
+                """CREATE TABLE IF NOT EXISTS trades (
+                    id INTEGER PRIMARY KEY,
+                    symbol TEXT,
+                    side TEXT,
+                    entry DOUBLE PRECISION,
+                    exit DOUBLE PRECISION,
+                    quantity DOUBLE PRECISION,
+                    stop_loss DOUBLE PRECISION,
+                    take_profit DOUBLE PRECISION,
+                    opened_at TEXT,
+                    closed_at TEXT,
+                    gross_pnl DOUBLE PRECISION,
+                    entry_fee DOUBLE PRECISION,
+                    exit_fee DOUBLE PRECISION,
+                    net_pnl DOUBLE PRECISION,
+                    reason TEXT,
+                    risk_amount DOUBLE PRECISION,
+                    expected_profit DOUBLE PRECISION,
+                    expected_loss DOUBLE PRECISION,
+                    duration_seconds DOUBLE PRECISION,
+                    entry_signal TEXT,
+                    exit_price DOUBLE PRECISION
+                )"""
+            )
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_trades_closed_at ON trades (closed_at DESC)")
+            cur.execute(
+                """CREATE TABLE IF NOT EXISTS equity_snapshots (
+                    id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                    created_at TEXT,
+                    balance DOUBLE PRECISION,
+                    equity DOUBLE PRECISION,
+                    unrealized_pnl DOUBLE PRECISION
+                )"""
+            )
+            cur.execute(
+                """CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )"""
+            )
+            cur.execute(
+                """CREATE TABLE IF NOT EXISTS open_positions (
+                    id INTEGER PRIMARY KEY,
+                    payload TEXT NOT NULL
+                )"""
+            )
+        _run_pg(_init)
+        return
 
-def load_account(default_balance):
-    return get_setting('account_state', {'balance': default_balance, 'realized_today': 0.0, 'day': None})
+    def _init_sqlite(c):
+        c.execute(
+            """CREATE TABLE IF NOT EXISTS trades (id INTEGER PRIMARY KEY, symbol TEXT, side TEXT, entry REAL, exit REAL, quantity REAL, stop_loss REAL, take_profit REAL, opened_at TEXT, closed_at TEXT, gross_pnl REAL, entry_fee REAL, exit_fee REAL, net_pnl REAL, reason TEXT, risk_amount REAL, expected_profit REAL, expected_loss REAL, duration_seconds REAL, entry_signal TEXT, exit_price REAL)"""
+        )
+        c.execute(
+            """CREATE TABLE IF NOT EXISTS equity_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT, balance REAL, equity REAL, unrealized_pnl REAL)"""
+        )
+        c.execute("""CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS open_positions (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)""")
+    _run_sqlite(target, _init_sqlite)
 
-def save_positions(positions):
-    with conn() as c:
-        c.execute('DELETE FROM open_positions')
-        c.executemany('INSERT INTO open_positions(id,payload) VALUES(?,?)', [(p['id'], json.dumps(p)) for p in positions])
 
-def load_positions():
-    with conn() as c: return [json.loads(r['payload']) for r in c.execute('SELECT payload FROM open_positions ORDER BY id').fetchall()]
+def save_trade(t: dict) -> None:
+    values = [t.get(k) for k in TRADE_KEYS]
+    backend, target = _resolve_backend()
+    if backend == "postgres":
+        cols = ",".join(TRADE_KEYS)
+        placeholders = ",".join("%s" for _ in TRADE_KEYS)
+        updates = ",".join(f"{k}=EXCLUDED.{k}" for k in TRADE_KEYS if k != "id")
+        sql = f"INSERT INTO trades ({cols}) VALUES ({placeholders}) ON CONFLICT (id) DO UPDATE SET {updates}"
+        _run_pg(lambda cur: cur.execute(sql, values))
+        return
+
+    cols = ",".join(TRADE_KEYS)
+    placeholders = ",".join("?" for _ in TRADE_KEYS)
+    _run_sqlite(target, lambda c: c.execute(f"INSERT OR REPLACE INTO trades ({cols}) VALUES ({placeholders})", values))
 
 
-def max_trade_id():
-    with conn() as c:
-        row=c.execute('SELECT COALESCE(MAX(id),0) AS max_id FROM trades').fetchone()
-        return int(row['max_id'] or 0)
+def get_trades(limit: int = 500) -> list[dict]:
+    backend, target = _resolve_backend()
+    if backend == "postgres":
+        def _query(cur):
+            cur.execute(
+                "SELECT * FROM trades ORDER BY closed_at DESC NULLS LAST, id DESC LIMIT %s",
+                (limit,),
+            )
+            return list(cur.fetchall())
+        return _run_pg(_query)
+
+    return _run_sqlite(
+        target,
+        lambda c: [dict(r) for r in c.execute("SELECT * FROM trades ORDER BY closed_at DESC LIMIT ?", (limit,)).fetchall()],
+    )
+
+
+def save_equity(balance: float, equity: float, unrealized: float) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    backend, target = _resolve_backend()
+    if backend == "postgres":
+        _run_pg(
+            lambda cur: cur.execute(
+                "INSERT INTO equity_snapshots(created_at,balance,equity,unrealized_pnl) VALUES(%s,%s,%s,%s)",
+                (now, balance, equity, unrealized),
+            )
+        )
+        return
+
+    _run_sqlite(
+        target,
+        lambda c: c.execute(
+            "INSERT INTO equity_snapshots(created_at,balance,equity,unrealized_pnl) VALUES(?,?,?,?)",
+            (now, balance, equity, unrealized),
+        ),
+    )
+
+
+def get_equity(limit: int = 500) -> list[dict]:
+    backend, target = _resolve_backend()
+    if backend == "postgres":
+        def _query(cur):
+            cur.execute("SELECT * FROM equity_snapshots ORDER BY id DESC LIMIT %s", (limit,))
+            return list(cur.fetchall())[::-1]
+        return _run_pg(_query)
+
+    return _run_sqlite(
+        target,
+        lambda c: [
+            dict(r)
+            for r in c.execute("SELECT * FROM equity_snapshots ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        ][::-1],
+    )
+
+
+def get_setting(key: str, default):
+    backend, target = _resolve_backend()
+    if backend == "postgres":
+        def _query(cur):
+            cur.execute("SELECT value FROM settings WHERE key=%s", (key,))
+            r = cur.fetchone()
+            return json.loads(r["value"]) if r else default
+        return _run_pg(_query)
+
+    def _query_sqlite(c):
+        r = c.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return json.loads(r["value"]) if r else default
+
+    return _run_sqlite(target, _query_sqlite)
+
+
+def set_setting(key: str, value) -> None:
+    encoded = json.dumps(value)
+    backend, target = _resolve_backend()
+    if backend == "postgres":
+        _run_pg(
+            lambda cur: cur.execute(
+                "INSERT INTO settings(key,value) VALUES(%s,%s) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value",
+                (key, encoded),
+            )
+        )
+        return
+
+    _run_sqlite(target, lambda c: c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (key, encoded)))
+
+
+def save_account(balance: float, realized_today: float, day) -> None:
+    set_setting("account_state", {"balance": balance, "realized_today": realized_today, "day": day.isoformat()})
+
+
+def load_account(default_balance: float) -> dict:
+    return get_setting("account_state", {"balance": default_balance, "realized_today": 0.0, "day": None})
+
+
+def save_positions(positions: list[dict]) -> None:
+    rows = [(p["id"], json.dumps(p)) for p in positions]
+    backend, target = _resolve_backend()
+    if backend == "postgres":
+        def _write(cur):
+            cur.execute("DELETE FROM open_positions")
+            if rows:
+                cur.executemany("INSERT INTO open_positions(id,payload) VALUES(%s,%s)", rows)
+        _run_pg(_write)
+        return
+
+    def _write_sqlite(c):
+        c.execute("DELETE FROM open_positions")
+        if rows:
+            c.executemany("INSERT INTO open_positions(id,payload) VALUES(?,?)", rows)
+
+    _run_sqlite(target, _write_sqlite)
+
+
+def load_positions() -> list[dict]:
+    backend, target = _resolve_backend()
+    if backend == "postgres":
+        def _query(cur):
+            cur.execute("SELECT payload FROM open_positions ORDER BY id")
+            return [json.loads(r["payload"]) for r in cur.fetchall()]
+        return _run_pg(_query)
+
+    return _run_sqlite(
+        target,
+        lambda c: [json.loads(r["payload"]) for r in c.execute("SELECT payload FROM open_positions ORDER BY id").fetchall()],
+    )
+
+
+def max_trade_id() -> int:
+    backend, target = _resolve_backend()
+    if backend == "postgres":
+        def _query(cur):
+            cur.execute("SELECT COALESCE(MAX(id),0) AS max_id FROM trades")
+            row = cur.fetchone()
+            return int((row["max_id"] if row else 0) or 0)
+        return _run_pg(_query)
+
+    def _query_sqlite(c):
+        row = c.execute("SELECT COALESCE(MAX(id),0) AS max_id FROM trades").fetchone()
+        return int(row["max_id"] or 0)
+
+    return _run_sqlite(target, _query_sqlite)

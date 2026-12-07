@@ -73,8 +73,9 @@ async def lifespan(app:FastAPI):
     yield
     state['running']=False
     if bot_task and not bot_task.done(): bot_task.cancel()
+    storage.close_db()
 app=FastAPI(title='QuantPilot BingX Futures Bot',version='2.2.0',lifespan=lifespan)
-app.add_middleware(CORSMiddleware,allow_origins=['http://localhost:5173','http://127.0.0.1:5173'],allow_credentials=True,allow_methods=['*'],allow_headers=['*'])
+app.add_middleware(CORSMiddleware,allow_origins=settings.parsed_cors_origins,allow_credentials=True,allow_methods=['*'],allow_headers=['*'])
 
 class RiskUpdate(BaseModel):
     risk_per_trade:float|None=Field(None,gt=0,le=0.02)

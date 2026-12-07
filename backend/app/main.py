@@ -56,7 +56,16 @@ async def cycle():
 
 async def runner():
     while True:
-        await cycle(); await asyncio.sleep(max(15,settings.poll_seconds))
+        try:
+            await cycle()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            state['errors'].append(f"Bot cycle: {str(exc)}")
+            state['errors']=state['errors'][-40:]
+            try: await broadcast()
+            except Exception: pass
+        await asyncio.sleep(max(15,settings.poll_seconds))
 
 @asynccontextmanager
 async def lifespan(app:FastAPI):
@@ -78,10 +87,13 @@ async def lifespan(app:FastAPI):
     for symbol in SYMBOLS:
         last_entry_candle[symbol]=storage.get_setting('last_entry_'+symbol,None)
     global bot_task
-    bot_task=asyncio.create_task(runner())
+    state['running']=bool(storage.get_setting('bot_running', False))
+    bot_task=asyncio.create_task(runner()) if state['running'] else None
     yield
-    state['running']=False
     if bot_task and not bot_task.done(): bot_task.cancel()
+    if bot_task:
+        try: await bot_task
+        except asyncio.CancelledError: pass
     await close_market_client()
     storage.close_db()
 app=FastAPI(title='QuantPilot BingX Futures Bot',version='2.2.0',lifespan=lifespan)
@@ -142,9 +154,23 @@ async def market_detail(symbol:str):
 async def start_bot():
     if not state['running']:
         state['running']=True
+        storage.set_setting('bot_running', True)
+    global bot_task
+    if bot_task is None or bot_task.done():
+        bot_task=asyncio.create_task(runner())
     return {"running":True,"mode":state['mode'],"trades_today":broker.trades_today,"max_trades_per_day":settings.max_trades_per_day}
 @app.post('/api/bot/stop')
-async def stop_bot(): state['running']=False; return {"running":False,"mode":state['mode'],"trades_today":broker.trades_today,"max_trades_per_day":settings.max_trades_per_day}
+async def stop_bot():
+    state['running']=False
+    storage.set_setting('bot_running', False)
+    global bot_task
+    if bot_task and not bot_task.done():
+        bot_task.cancel()
+        try: await bot_task
+        except asyncio.CancelledError: pass
+    bot_task=None
+    await broadcast()
+    return {"running":False,"mode":state['mode'],"trades_today":broker.trades_today,"max_trades_per_day":settings.max_trades_per_day}
 @app.post('/api/bot/scan')
 async def scan_now(): await cycle(); return await snapshot()
 @app.get('/api/positions')

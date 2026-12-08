@@ -1,6 +1,6 @@
 from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 
 _ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 
@@ -21,12 +21,29 @@ class Settings(BaseSettings):
     enable_vst_orders: bool = False
     max_trades_per_day: int = Field(10, ge=1, le=10)
     min_signal_score: int = Field(75, ge=60, le=100)
-    bingx_api_key: str = ""
-    bingx_secret_key: str = ""
+    bingx_api_key: SecretStr = SecretStr("")
+    bingx_secret_key: SecretStr = SecretStr("")
+    bingx_live_api_key: SecretStr = SecretStr("")
+    bingx_live_secret_key: SecretStr = SecretStr("")
+    enable_live_trading: bool = False
     admin_username: SecretStr = SecretStr("")
     admin_password: SecretStr = SecretStr("")
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     model_config = SettingsConfigDict(env_file=(_ENV_FILE, ".env"), extra="ignore")
+
+    @model_validator(mode="after")
+    def validate_bingx_credential_pairs(self):
+        pairs = (
+            ("BINGX_API_KEY", self.bingx_api_key),
+            ("BINGX_SECRET_KEY", self.bingx_secret_key),
+            ("BINGX_LIVE_API_KEY", self.bingx_live_api_key),
+            ("BINGX_LIVE_SECRET_KEY", self.bingx_live_secret_key),
+        )
+        for key_name, secret_name in (("BINGX_API_KEY", "BINGX_SECRET_KEY"), ("BINGX_LIVE_API_KEY", "BINGX_LIVE_SECRET_KEY")):
+            values = {name: value.get_secret_value().strip() for name, value in pairs}
+            if bool(values[key_name]) != bool(values[secret_name]):
+                raise ValueError(f"{key_name} and {secret_name} must be configured together")
+        return self
 
     @property
     def parsed_cors_origins(self) -> list[str]:

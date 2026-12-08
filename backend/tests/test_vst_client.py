@@ -1,0 +1,328 @@
+import asyncio
+import hashlib
+import hmac
+from urllib.parse import parse_qsl
+
+import pytest
+from fastapi import HTTPException
+import httpx
+from pydantic import ValidationError
+
+from app import main
+from app.vst import BingXAPIError, BingXClient
+
+
+def test_signing_uses_raw_sorted_values_before_url_encoding(monkeypatch):
+    monkeypatch.setattr("app.vst.time.time", lambda: 1.234)
+    client = BingXClient("key-is-private", "secret-is-private", "https://open-api-vst.bingx.com", "BingX VST")
+    query = client._signed_query({
+        "symbol": "BTC-USDT",
+        "stopLoss": '{"type":"STOP_MARKET","stopPrice":46500.0}',
+    })
+    values = dict(parse_qsl(query))
+    canonical = 'recvWindow=5000&stopLoss={"type":"STOP_MARKET","stopPrice":46500.0}&symbol=BTC-USDT&timestamp=1234'
+    expected = hmac.new(b"secret-is-private", canonical.encode(), hashlib.sha256).hexdigest()
+    assert values["signature"] == expected
+    assert values["stopLoss"] == '{"type":"STOP_MARKET","stopPrice":46500.0}'
+    assert "key-is-private" not in query
+    assert "secret-is-private" not in query
+
+
+def test_missing_credentials_fail_closed_without_network():
+    client = BingXClient("", "", "https://open-api-vst.bingx.com", "BingX VST")
+    with pytest.raises(BingXAPIError, match="credentials are not configured"):
+        asyncio.run(client.account_balance())
+
+
+def test_timeout_is_sanitized(monkeypatch):
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def request(self, *_args, **_kwargs):
+            raise httpx.TimeoutException("private request details")
+
+    monkeypatch.setattr("app.vst.httpx.AsyncClient", lambda **_kwargs: FakeClient())
+    client = BingXClient("private-key", "private-secret", "https://open-api-vst.bingx.com", "BingX VST")
+    with pytest.raises(BingXAPIError, match="request timed out") as error:
+        asyncio.run(client.account_balance())
+    assert "private" not in str(error.value)
+
+
+def test_exchange_auth_failure_is_sanitized(monkeypatch):
+    class FakeResponse:
+        status_code = 200
+        is_error = False
+
+        def json(self):
+            return {"code": 100413, "msg": "contains sensitive request details"}
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def request(self, *_args, **_kwargs):
+            return FakeResponse()
+
+    monkeypatch.setattr("app.vst.httpx.AsyncClient", lambda **_kwargs: FakeClient())
+    client = BingXClient("private-key", "private-secret", "https://open-api-vst.bingx.com", "BingX VST")
+    with pytest.raises(BingXAPIError, match="credentials, signature, or permissions") as error:
+        asyncio.run(client.account_balance())
+    assert "sensitive" not in str(error.value)
+
+
+def test_vst_order_schema_accepts_ticket_payload_and_rejects_empty_or_non_finite_prices():
+    valid_payload = {
+        "symbol": "BTC-USDT",
+        "side": "LONG",
+        "quantity": 0.001,
+        "stop_loss": 46500.0,
+        "take_profit": 47400.0,
+        "confirm_demo_order": True,
+    }
+    order = main.VSTOrder.model_validate(valid_payload)
+    assert order.model_dump() == valid_payload
+
+    for field in ("quantity", "stop_loss", "take_profit"):
+        for invalid in (0, float("nan"), float("inf")):
+            with pytest.raises(ValidationError):
+                main.VSTOrder.model_validate({**valid_payload, field: invalid})
+
+    with pytest.raises(ValidationError):
+        main.VSTOrder.model_validate({**valid_payload, "stop_loss": None})
+
+
+@pytest.mark.parametrize(
+    "quantity,stop_loss,expected_status",
+    [
+        (1.0, 46500.0, 400),  # exceeds configured leverage exposure
+        (0.001, 45000.0, 400),  # exceeds configured per-trade risk budget
+    ],
+)
+def test_vst_order_respects_risk_and_exposure_caps(monkeypatch, quantity, stop_loss, expected_status):
+    monkeypatch.setattr(main.settings, "enable_vst_orders", True)
+    monkeypatch.setitem(main.state, "mode", "DEMO")
+    monkeypatch.setitem(main.prices, "BTC-USDT", 46956.3)
+
+    async def fake_klines(*_args, **_kwargs):
+        import pandas as pd
+        return pd.DataFrame([{"close": 46956.3}])
+
+    monkeypatch.setattr(main, "fetch_klines", fake_klines)
+    monkeypatch.setattr(main, "exchange_snapshot", lambda *_args, **_kwargs: asyncio.sleep(0, result={"asset":"VST","balance":100,"equity":100,"unrealized_pnl":0,"positions":[],"trades":[]}))
+    monkeypatch.setattr(main.storage, "get_setting", lambda _key, default=None: default)
+    monkeypatch.setattr(main.storage, "set_setting", lambda *_args, **_kwargs: None)
+    body = main.VSTOrder(
+        symbol="BTC-USDT",
+        side="LONG",
+        quantity=quantity,
+        stop_loss=stop_loss,
+        take_profit=48000.0,
+        confirm_demo_order=True,
+    )
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(main.vst_order(body))
+    assert error.value.status_code == expected_status
+
+
+def test_vst_order_bracket_error_includes_fresh_market_price(monkeypatch):
+    monkeypatch.setattr(main.settings, "enable_vst_orders", True)
+    monkeypatch.setitem(main.state, "mode", "DEMO")
+
+    async def fake_klines(*_args, **_kwargs):
+        import pandas as pd
+        return pd.DataFrame([{"close": 46956.3}])
+
+    monkeypatch.setattr(main, "fetch_klines", fake_klines)
+    body = main.VSTOrder(
+        symbol="BTC-USDT",
+        side="LONG",
+        quantity=0.001,
+        stop_loss=47000.0,
+        take_profit=48000.0,
+        confirm_demo_order=True,
+    )
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(main.vst_order(body))
+    assert error.value.status_code == 400
+    assert error.value.detail == "LONG requires stop-loss < current price (46956.3) < take-profit"
+
+
+def test_environment_switch_requires_live_confirmation_and_backend_gate(monkeypatch):
+    monkeypatch.setitem(main.state, "mode", "PAPER")
+    monkeypatch.setattr(main.settings, "enable_live_trading", False)
+    class ConfiguredLive:
+        configured = True
+    monkeypatch.setattr(main, "live", ConfiguredLive())
+    with pytest.raises(HTTPException) as no_confirmation:
+        asyncio.run(main.switch_environment(main.EnvironmentSwitch(environment="LIVE", confirm_live=False)))
+    assert no_confirmation.value.status_code == 400
+    with pytest.raises(HTTPException) as disabled:
+        asyncio.run(main.switch_environment(main.EnvironmentSwitch(environment="LIVE", confirm_live=True)))
+    assert disabled.value.status_code == 403
+    assert main.state["mode"] != "LIVE"
+
+
+def test_exchange_snapshot_keeps_demo_and_live_account_data_separate(monkeypatch):
+    class FakeClient:
+        def __init__(self, asset, balance):
+            self.asset = asset
+            self.balance = balance
+
+        async def account_balance(self):
+            return [{"asset": self.asset, "balance": str(self.balance), "equity": str(self.balance), "unrealizedProfit": "0"}]
+
+        async def positions(self):
+            return [{"symbol": f"{self.asset}-PAIR", "positionAmt": "0.001"}]
+
+        async def order_history(self, limit):
+            return [{"orderId": int(self.balance)}]
+
+        async def open_orders(self):
+            return []
+
+    monkeypatch.setattr(main, "environment_client", lambda mode: FakeClient("VST", 1000) if mode == "DEMO" else FakeClient("USDT", 2000))
+    saved={}
+    monkeypatch.setattr(main.storage,"get_setting",lambda key,default=None:saved.get(key,default))
+    monkeypatch.setattr(main.storage,"set_setting",lambda key,value:saved.__setitem__(key,value))
+
+    async def run():
+        demo = await main.exchange_snapshot("DEMO", force=True)
+        live = await main.exchange_snapshot("LIVE", force=True)
+        assert demo["asset"] == "VST" and demo["balance"] == 1000
+        assert live["asset"] == "USDT" and live["balance"] == 2000
+        assert demo["positions"][0]["symbol"] != live["positions"][0]["symbol"]
+        assert demo["trades"] != live["trades"]
+
+    asyncio.run(run())
+
+
+def test_demo_environment_switch_validates_connection_and_clears_old_market_cache(monkeypatch):
+    monkeypatch.setitem(main.state, "mode", "PAPER")
+    monkeypatch.setattr(main, "exchange_snapshot", lambda mode, force=False: asyncio.sleep(0, result={"asset": "VST", "balance": 1000, "equity": 1000, "unrealized_pnl": 0, "positions": [], "trades": []}))
+    monkeypatch.setattr(main, "broadcast", lambda: asyncio.sleep(0))
+    monkeypatch.setattr(main.storage, "set_setting", lambda *_args, **_kwargs: None)
+    monkeypatch.setitem(main.prices, "BTC-USDT", 123.0)
+    monkeypatch.setitem(main.market_cache, "BTC-USDT", object())
+    result = asyncio.run(main.switch_environment(main.EnvironmentSwitch(environment="DEMO")))
+    assert result["active"] == "DEMO"
+    assert main.state["mode"] == "DEMO"
+    assert main.prices == {}
+    assert main.market_cache == {}
+
+
+@pytest.mark.parametrize("mode", ["DEMO", "LIVE"])
+def test_strategy_order_uses_only_selected_exchange_client(monkeypatch, mode):
+    class FakeClient:
+        def __init__(self):
+            self.orders = []
+
+        async def place_market_order(self, *args, **kwargs):
+            self.orders.append((args, kwargs))
+            return {"orderId": "entry-1"}
+
+        async def test_market_order(self, *_args, **_kwargs):
+            return {"validated": True}
+
+        async def order_details(self, *_args, **_kwargs):
+            return {"order":{"orderId":"entry-1","status": "FILLED", "executedQty": "0.9"}}
+
+    client = FakeClient()
+    monkeypatch.setitem(main.state, "mode", mode)
+    monkeypatch.setattr(main.settings, "enable_vst_orders", True)
+    monkeypatch.setattr(main.settings, "enable_live_trading", mode == "LIVE")
+    monkeypatch.setattr(main, "environment_client", lambda selected: client if selected == mode else None)
+    snapshots = [
+        {"asset":"VST" if mode == "DEMO" else "USDT","balance":1000,"equity":1000,"available_margin":1000,"unrealized_pnl":0,"positions":[],"trades":[],"orders":[],"open_orders":[]},
+        {"asset":"VST" if mode == "DEMO" else "USDT","balance":1000,"equity":1000,"available_margin":900,"unrealized_pnl":0,
+         "positions":[{"symbol":"BTC-USDT","side":"LONG","positionSide":"LONG","positionAmt":"0.9","positionId":"p1"}],
+         "trades":[],"orders":[],"open_orders":[{"symbol":"BTC-USDT","type":"STOP_MARKET"},{"symbol":"BTC-USDT","type":"TAKE_PROFIT_MARKET"}]},
+    ]
+    monkeypatch.setattr(main, "exchange_snapshot", lambda *_args, **_kwargs: asyncio.sleep(0, result=snapshots.pop(0)))
+    monkeypatch.setattr(main, "fetch_klines", lambda *_args, **_kwargs: asyncio.sleep(0, result=__import__("pandas").DataFrame([{"close":100.0}])))
+    monkeypatch.setattr(main.storage, "get_setting", lambda _key, default=None: default)
+    monkeypatch.setattr(main.storage, "set_setting", lambda *_args, **_kwargs: None)
+    monkeypatch.setitem(main.state, "safety_halt", False)
+    assert asyncio.run(main.execute_strategy_order("BTC-USDT", {"signal":"LONG","atr":1.0,"stop_loss":99.0}, mode))
+    assert len(client.orders) == 1
+    assert client.orders[0][0][0] == "BTC-USDT"
+    assert client.orders[0][1]["client_order_id"].startswith("qp")
+    plan = main.build_position_plan("LONG",100,1,1000,99,risk_budget=1,target_profit_cash=3,max_quantity=50)
+    assert client.orders[0][0][3] == pytest.approx(plan["quantity"])
+    assert client.orders[0][0][4] == pytest.approx(plan["stop_loss"])
+    assert client.orders[0][0][5] == pytest.approx(plan["take_profit"])
+
+
+def test_external_daily_trade_limit_counts_filled_and_partial_entries(monkeypatch):
+    monkeypatch.setitem(main.state, "mode", "DEMO")
+    monkeypatch.setattr(main.settings, "enable_vst_orders", True)
+    monkeypatch.setattr(main.storage, "get_setting", lambda _key, default=None: default)
+    monkeypatch.setattr(main.storage, "set_setting", lambda *_args, **_kwargs: None)
+    now = int(main.datetime.now(main.timezone.utc).replace(hour=0,minute=0,second=0,microsecond=0).timestamp()*1000)+1000
+    orders=[{"orderId":str(i),"type":"MARKET","status":"PARTIALLYFILLED" if i==0 else "FILLED","executedQty":"0.1","time":now} for i in range(10)]
+    account={"equity":1000,"available_margin":1000,"positions":[],"orders":orders,"trades":[],"asset":"VST"}
+    body=main.VSTOrder(symbol="BTC-USDT",side="LONG",quantity=0.001,stop_loss=99,take_profit=103,confirm_demo_order=True)
+    with pytest.raises(HTTPException,match="daily trade limit") as error:
+        main.external_risk_guard("DEMO",account,100,body)
+    assert error.value.status_code==403
+
+
+def test_shared_position_plan_targets_one_dollar_loss_and_three_dollar_profit():
+    for side, price, stop in (("LONG",100,99),("SHORT",100,101)):
+        plan=main.build_position_plan(side,price,1,1000,stop,risk_budget=1,target_profit_cash=3,max_quantity=100)
+        assert plan["expected_loss"]==pytest.approx(1,abs=1e-9)
+        assert plan["expected_profit"]==pytest.approx(3,abs=1e-9)
+
+
+def test_bingx_nested_order_response_is_unwrapped_for_fill_confirmation():
+    order=main.unwrap_exchange_order({"order":{"orderId":123,"clientOrderId":"safe-id","status":"FILLED","executedQty":"0.5"}})
+    assert order=={"orderId":123,"clientOrderId":"safe-id","status":"FILLED","executedQty":"0.5"}
+
+
+def test_strategy_order_halts_when_exchange_does_not_confirm_a_fill(monkeypatch):
+    class FakeClient:
+        async def test_market_order(self, *_args, **_kwargs): return {"validated":True}
+        async def place_market_order(self, *_args, **_kwargs): return {"orderId":"entry-uncertain"}
+        async def order_details(self, *_args, **_kwargs): return {"status":"NEW","executedQty":"0"}
+    client=FakeClient()
+    monkeypatch.setitem(main.state,"mode","DEMO");monkeypatch.setitem(main.state,"safety_halt",False)
+    monkeypatch.setattr(main.settings,"enable_vst_orders",True)
+    monkeypatch.setattr(main,"environment_client",lambda _mode:client)
+    monkeypatch.setattr(main,"fetch_klines",lambda *_args,**_kwargs:asyncio.sleep(0,result=__import__("pandas").DataFrame([{"close":100.0}])))
+    monkeypatch.setattr(main,"exchange_snapshot",lambda *_args,**_kwargs:asyncio.sleep(0,result={"equity":1000,"available_margin":1000,"positions":[],"orders":[],"trades":[],"open_orders":[]}))
+    monkeypatch.setattr(main.storage,"get_setting",lambda _key,default=None:default)
+    monkeypatch.setattr(main.storage,"set_setting",lambda *_args,**_kwargs:None)
+    with pytest.raises(BingXAPIError,match="not confirmed filled"):
+        asyncio.run(main.execute_strategy_order("BTC-USDT",{"signal":"LONG","atr":1,"stop_loss":99,"candle_time":"one-candle"},"DEMO"))
+    assert main.state["safety_halt"] is True
+    assert main.state["running"] is False
+
+
+def test_strategy_order_does_not_retry_same_candle(monkeypatch):
+    monkeypatch.setitem(main.state,"safety_halt",False)
+    monkeypatch.setitem(main.last_entry_candle,"DEMO:BTC-USDT","same-candle")
+    assert asyncio.run(main.execute_strategy_order("BTC-USDT",{"signal":"LONG","atr":1,"stop_loss":99,"candle_time":"same-candle"},"DEMO")) is False
+
+
+def test_live_bot_start_requires_funded_exchange_account(monkeypatch):
+    monkeypatch.setitem(main.state,"mode","LIVE");monkeypatch.setitem(main.state,"running",False)
+    monkeypatch.setattr(main.settings,"enable_live_trading",True)
+    monkeypatch.setattr(main,"exchange_snapshot",lambda *_args,**_kwargs:asyncio.sleep(0,result={"equity":0,"available_margin":0,"orders":[],"trades":[],"positions":[],"asset":"USDT"}))
+    with pytest.raises(HTTPException,match="positive BingX equity and available margin") as error:
+        asyncio.run(main.start_bot(main.BotStart(confirm_live_bot=True)))
+    assert error.value.status_code==403
+
+
+def test_live_order_endpoint_fails_closed_without_live_enable(monkeypatch):
+    monkeypatch.setitem(main.state, "mode", "LIVE")
+    monkeypatch.setattr(main.settings, "enable_live_trading", False)
+    body = main.LiveOrder(symbol="BTC-USDT",side="LONG",quantity=0.001,stop_loss=90,take_profit=110,confirm_live_order=True)
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(main.live_order(body))
+    assert error.value.status_code == 403

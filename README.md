@@ -2,7 +2,7 @@
 
 A local-first crypto futures research and paper-trading dashboard. This release upgrades the previous QuantPilot BingX starter with a rule-based multi-timeframe Smart Money Concepts (SMC) + ICT-style scalping engine.
 
-> **Safety:** PAPER mode is the default. Production/live trading is not implemented. BingX VST demo order placement is a separate, disabled-by-default feature that requires explicit backend configuration and manual confirmation. Trading is risky; strategy signals are not guaranteed to be profitable.
+> **Safety:** PAPER mode is the default. BingX VST and production Live orders use separate credentials and are disabled by default in `.env.example`. Live automation requires a separate backend enable flag plus explicit confirmation when switching to Live and starting the bot. Automated exchange entries target approximately $1 estimated loss / $3 net profit after estimated trading fees, with a hard maximum of 10 entries per UTC day. Slippage, funding, and exchange execution can change results; trading is risky and strategy signals are not guaranteed to be profitable.
 
 ## Strategy profile
 
@@ -219,10 +219,14 @@ bingx-futures-bot/
 ## Safety checklist
 
 - [x] PAPER is the default mode.
-- [x] Live production trading is not implemented.
+- [x] Live production integration uses separate backend-only credentials and a separate activation gate.
+- [x] Live environment switching, bot activation, and every manual Live order require explicit confirmation.
+- [x] Automated Demo/Live entries run the shared SMC strategy and preflight the exact order parameters before placing an exchange order.
+- [x] Automated exchange orders verify BingX fill state and both attached protective orders; unresolved responses halt automation for reconciliation.
+- [x] BingX Live trading remains disabled in the local backend configuration while account funds are zero; no Live orders were placed.
 - [x] VST orders are disabled by default and require explicit confirmation.
 - [x] API secrets are read by the backend, not exposed in frontend code.
 - [x] Risk-per-trade and leverage caps are validated by the API.
-- [x] Maximum daily trade count is enforced by the paper broker.
-- [ ] VST order execution and fills have not been verified in this environment.
+- [x] Maximum daily trade count is enforced by Paper and BingX exchange order history, capped at 10.
+- [x] A small VST/Testnet automated order was preflighted, filled, verified with TP/SL, and closed after the check.
 - [ ] Strategy profitability has not been established; forward paper testing is required.

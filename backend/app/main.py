@@ -1,21 +1,126 @@
-import asyncio, hashlib, hmac, json, secrets
-from datetime import datetime, timezone
+import asyncio, hashlib, hmac, json, math, secrets
+from datetime import datetime, timezone, date
 from contextlib import asynccontextmanager
+from typing import Literal
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, SecretStr
 from .config import settings, SYMBOLS
-from .market import fetch_klines, close_client as close_market_client
+from .market import fetch_klines, close_client as close_market_client, BASE_URL as LIVE_MARKET_BASE
 from .strategy import analyze, analyze_smc, enrich
-from .paper import broker
+from .paper import broker, build_position_plan
 from . import storage
 from .backtest import run_backtest
-from .vst import vst
+from .vst import vst, live, BingXAPIError
 
 state={"running":False,"last_cycle":None,"errors":[],"signals":{},"mode":"PAPER"}
 prices={}; market_cache={}; last_entry_candle={}; bot_task=None; clients:set[WebSocket]=set()
+exchange_cache={}
+LIVE_DAILY_TRADE_LIMIT=10
+AUTO_STOP_LOSS_USD=1.0
+AUTO_TAKE_PROFIT_USD=3.0
 risk={"risk_per_trade":settings.risk_per_trade,"max_open_positions":settings.max_open_positions,"daily_loss_limit":settings.daily_loss_limit,"leverage":settings.leverage,"sl_atr_multiplier":settings.sl_atr_multiplier,"risk_reward":settings.risk_reward,"taker_fee_rate":settings.taker_fee_rate,"max_trades_per_day":settings.max_trades_per_day,"min_signal_score":settings.min_signal_score}
+
+def read_trading_setting(key,default):
+    try:return storage.get_setting(key,default)
+    except Exception:raise HTTPException(503,'Trading state is unavailable; exchange trading is blocked') from None
+
+def write_trading_setting(key,value):
+    try:storage.set_setting(key,value)
+    except Exception:raise HTTPException(503,'Trading state is unavailable; exchange trading is blocked') from None
+
+def environment_client(mode:str|None=None):
+    selected=mode or state['mode']
+    if selected=='DEMO': return vst
+    if selected=='LIVE': return live
+    return None
+
+def market_base(mode:str|None=None)->str:
+    return 'https://open-api-vst.bingx.com' if (mode or state['mode'])=='DEMO' else LIVE_MARKET_BASE
+
+async def exchange_snapshot(mode:str,force:bool=False)->dict:
+    cached=exchange_cache.get(mode)
+    if cached and not force and (datetime.now(timezone.utc)-cached['at']).total_seconds()<5:
+        return cached['data']
+    client=environment_client(mode)
+    if client is None: return {}
+    try:
+        open_orders_call=client.open_orders() if hasattr(client,'open_orders') else asyncio.sleep(0,result=[])
+        balance,positions,orders,open_orders=await asyncio.gather(
+            client.account_balance(),client.positions(),client.order_history(limit=500),open_orders_call)
+    except BingXAPIError as exc:
+        raise HTTPException(502,str(exc))
+    except Exception:
+        raise HTTPException(502,f'{mode} account data is temporarily unavailable')
+    rows=balance if isinstance(balance,list) else balance.get('balances',[]) if isinstance(balance,dict) else []
+    asset='VST' if mode=='DEMO' else 'USDT'
+    account=next((r for r in rows if isinstance(r,dict) and r.get('asset')==asset),None)
+    if account is None and mode=='DEMO' and rows:
+        account=next((r for r in rows if isinstance(r,dict)),None)
+    if account is None and mode=='LIVE':
+        raise HTTPException(502,'BingX live account did not return a USDT balance')
+    def number(value):
+        try: return float(value or 0)
+        except (TypeError,ValueError): return 0.0
+    if not isinstance(positions,list): positions=positions.get('positions',[]) if isinstance(positions,dict) else []
+    if not isinstance(orders,list): orders=orders.get('orders',[]) if isinstance(orders,dict) else []
+    fills=[]
+    if hasattr(client,'fill_history'):
+        now_ms=int(datetime.now(timezone.utc).timestamp()*1000)
+        start_ms=now_ms-7*24*60*60*1000
+        try:
+            fills=await client.fill_history(start_ms,now_ms)
+            if not isinstance(fills,list): fills=fills.get('fills',[]) if isinstance(fills,dict) else []
+        except BingXAPIError:
+            fills=[]
+    if not isinstance(open_orders,list): open_orders=open_orders.get('orders',[]) if isinstance(open_orders,dict) else []
+    def order_trigger(order):
+        for key in ('stopPrice','triggerPrice','price'):
+            try:
+                value=float(order.get(key) or 0)
+                if value>0:return value
+            except (TypeError,ValueError): pass
+        return 0.0
+    active_positions=[]
+    for position in positions:
+        if not isinstance(position,dict):continue
+        try: amount=float(position.get('positionAmt') or 0)
+        except (TypeError,ValueError): amount=0
+        if amount==0:continue
+        symbol=position.get('symbol')
+        raw_side=str(position.get('positionSide') or '').upper()
+        side=raw_side if raw_side in {'LONG','SHORT'} else ('LONG' if amount>0 else 'SHORT')
+        matching=[o for o in open_orders if isinstance(o,dict) and o.get('symbol')==symbol and str(o.get('positionSide') or 'BOTH').upper() in {side,'BOTH'}]
+        stop=next((order_trigger(o) for o in matching if 'STOP' in str(o.get('type','')).upper()),0.0)
+        target=next((order_trigger(o) for o in matching if 'TAKE_PROFIT' in str(o.get('type','')).upper()),0.0)
+        active_positions.append({**position,'id':str(position.get('positionId') or f'{symbol}:{side}'),'side':side,
+            'entry':number(position.get('avgPrice')),'quantity':abs(amount),'stop_loss':stop or None,'take_profit':target or None,
+            'current_price':prices.get(symbol),'unrealized_pnl':number(position.get('unrealizedProfit')),
+            'realized_pnl':number(position.get('realisedProfit',position.get('realizedProfit'))),
+            'opened_at':position.get('updateTime') or position.get('openTime')})
+    now=datetime.now(timezone.utc)
+    history_key=f'{mode.lower()}_equity_history'
+    try:equity_history=storage.get_setting(history_key,[])
+    except Exception:equity_history=[]
+    if not isinstance(equity_history,list):equity_history=[]
+    try:last_sample=datetime.fromisoformat(equity_history[-1]['created_at']).timestamp() if equity_history else 0
+    except (KeyError,TypeError,ValueError):last_sample=0
+    if now.timestamp()-last_sample>=60:
+        equity_history=(equity_history+[{'created_at':now.isoformat(),'balance':number(account.get('balance')) if account else 0.0,
+            'equity':number(account.get('equity')) if account else 0.0,'unrealized_pnl':number(account.get('unrealizedProfit')) if account else 0.0}])[-500:]
+        try:storage.set_setting(history_key,equity_history)
+        except Exception:equity_history=[]
+    result={'asset':asset,'balance':number(account.get('balance')) if account else 0.0,
+            'equity':number(account.get('equity')) if account else 0.0,
+            'available_margin':number(account.get('availableMargin')) if account else 0.0,
+            'used_margin':number(account.get('usedMargin')) if account else 0.0,
+            'realized_pnl':number(account.get('realisedProfit',account.get('realizedProfit'))) if account else 0.0,
+            'unrealized_pnl':number(account.get('unrealizedProfit')) if account else 0.0,
+            'positions':active_positions,'trades':fills if fills else orders,'orders':orders,'open_orders':open_orders,'equity_history':equity_history,
+            'trade_history_source':'fills' if fills else 'orders'}
+    exchange_cache[mode]={'at':datetime.now(timezone.utc),'data':result}
+    return result
 
 SESSION_COOKIE="quantpilot_session"
 PUBLIC_AUTH_PATHS={"/api/auth/login","/api/auth/session"}
@@ -45,6 +150,20 @@ def has_session(token: str | None) -> bool:
     return any(hmac.compare_digest(digest, active) for active in active_sessions)
 
 async def snapshot():
+    if state['mode'] in {'DEMO','LIVE'}:
+        account=await exchange_snapshot(state['mode'])
+        market={}
+        for symbol,frame in market_cache.items():
+            if frame is not None and not frame.empty:
+                market[symbol]=json.loads(enrich(frame).tail(120).to_json(orient='records'))
+        risk_snapshot=await get_risk()
+        return {'running':state['running'],'last_cycle':state['last_cycle'],'errors':state['errors'][-8:],'signals':state['signals'],
+                'prices':prices,'balance':account['balance'],'equity':account['equity'],'unrealized_pnl':account['unrealized_pnl'],
+                'realized_pnl':account['realized_pnl'],'available_margin':account['available_margin'],'used_margin':account['used_margin'],
+                'balance_asset':account['asset'],'positions':account['positions'],'trades':account['trades'],'orders':account['orders'],
+                'open_orders':account['open_orders'],'trade_history_source':account['trade_history_source'],'equity_history':account['equity_history'],
+                'market':market,'paper_mode':False,'mode':state['mode'],'risk':risk_snapshot,'symbols':SYMBOLS,
+                'trades_today':risk_snapshot['trades_today'],'max_trades_per_day':settings.max_trades_per_day}
     unrealized=broker.unrealized(prices); equity=broker.equity(prices)
     broker._roll_day()
     risk_snapshot={**risk,"trades_today":broker.trades_today,"daily_realized_pnl":broker.realized_today,"daily_loss_limit_cash":settings.starting_balance*risk['daily_loss_limit'],"open_positions":len(broker.positions),"max_open_positions":risk['max_open_positions'],"risk_status":"BLOCKED" if broker.realized_today<=-(settings.starting_balance*risk['daily_loss_limit']) else "NORMAL"}
@@ -61,26 +180,201 @@ async def broadcast():
         except Exception: dead.append(ws)
     for ws in dead: clients.discard(ws)
 
+def halt_automated_trading(message:str):
+    state['running']=False
+    state['safety_halt']=True
+    state['errors'].append(message)
+    state['errors']=state['errors'][-40:]
+    try:storage.set_setting('bot_running',False)
+    except Exception:pass
+
+def unwrap_exchange_order(value):
+    current=value
+    for _ in range(3):
+        if not isinstance(current,dict):return None
+        if any(key in current for key in ('orderId','orderID','status','executedQty')):return current
+        nested=next((current[key] for key in ('order','data','result') if isinstance(current.get(key),dict)),None)
+        if nested is None:return current
+        current=nested
+    return current if isinstance(current,dict) else None
+
+async def confirm_external_order(mode:str,client,symbol:str,side:str,result:dict,client_order_id:str|None=None)->tuple[dict,dict]:
+    submitted=unwrap_exchange_order(result)
+    if submitted is None:raise BingXAPIError(f'{mode} returned no order confirmation')
+    order_id=submitted.get('orderId') or submitted.get('orderID')
+    if order_id:
+        confirmed=unwrap_exchange_order(await client.order_details(symbol,order_id=order_id))
+    elif client_order_id:
+        confirmed=unwrap_exchange_order(await client.order_details(symbol,client_order_id=client_order_id))
+    else:raise BingXAPIError(f'{mode} returned no verifiable order identifier')
+    if confirmed is None:raise BingXAPIError(f'{mode} order lookup returned no details')
+    status=str(confirmed.get('status','')).upper() if isinstance(confirmed,dict) else ''
+    try:executed=float(confirmed.get('executedQty') or 0) if isinstance(confirmed,dict) else 0
+    except (TypeError,ValueError):executed=0
+    if status not in {'FILLED','PARTIALLYFILLED','PARTIALLY_FILLED'} or executed<=0:
+        raise BingXAPIError(f'{mode} order is not confirmed filled')
+    exchange_cache.pop(mode,None)
+    account=await exchange_snapshot(mode,force=True)
+    position=next((p for p in account['positions'] if p.get('symbol')==symbol and p.get('side')==side),None)
+    protection=[o for o in account.get('open_orders',[]) if isinstance(o,dict) and o.get('symbol')==symbol]
+    has_stop=any('STOP' in str(o.get('type','')).upper() for o in protection)
+    has_target=any('TAKE_PROFIT' in str(o.get('type','')).upper() for o in protection)
+    if not position or not has_stop or not has_target:
+        raise BingXAPIError(f'{mode} fill or attached TP/SL could not be verified')
+    return confirmed,account
+
+async def _execute_strategy_order(symbol:str,signal:dict,mode:str,candle_key:str|None=None,account_snapshot:dict|None=None)->bool:
+    if mode not in {'DEMO','LIVE'}: return False
+    if mode=='DEMO' and not settings.enable_vst_orders: return False
+    if mode=='LIVE' and not settings.enable_live_trading: return False
+    if state.get('safety_halt'): return False
+    side=signal.get('signal')
+    if side not in {'LONG','SHORT'}: return False
+    candle_key=candle_key or signal.get('candle_time')
+    entry_key=f'{mode}:{symbol}'
+    if candle_key and last_entry_candle.get(entry_key)==candle_key:return False
+    frame=await fetch_klines(symbol,'1m',2,market_base(mode))
+    current=float(frame.iloc[-1].close)
+    atr=float(signal.get('atr') or 0)
+    if not math.isfinite(current) or current<=0 or not math.isfinite(atr) or atr<=0: return False
+    client=environment_client(mode)
+    account=account_snapshot or await exchange_snapshot(mode,force=True)
+    if any(p.get('symbol')==symbol for p in account['positions']): return False
+    if any(o.get('symbol')==symbol and str(o.get('type','')).upper()=='MARKET' for o in account.get('open_orders',[]) if isinstance(o,dict)):
+        return False
+    margin_value=account.get('available_margin')
+    available=min(float(account.get('equity') or 0),float(account.get('equity') or 0) if margin_value is None else float(margin_value or 0))
+    max_quantity=available*risk['leverage']/current if available>0 else 0
+    plan=build_position_plan(side,current,atr,account['equity'],signal.get('stop_loss'),
+        risk_budget=AUTO_STOP_LOSS_USD,target_profit_cash=AUTO_TAKE_PROFIT_USD,max_quantity=max_quantity)
+    if not plan or plan['expected_loss']>AUTO_STOP_LOSS_USD+0.01:
+        return False
+    if plan['expected_loss']<AUTO_STOP_LOSS_USD-0.05:
+        raise HTTPException(403,f'{mode} available equity or margin is insufficient to size the fixed $1 stop safely')
+    quantity=plan['quantity']; stop=plan['stop_loss']; target=plan['take_profit']
+    body=VSTOrder(symbol=symbol,side=side,quantity=quantity,stop_loss=stop,take_profit=target,confirm_demo_order=True) if mode=='DEMO' else LiveOrder(symbol=symbol,side=side,quantity=quantity,stop_loss=stop,take_profit=target,confirm_live_order=True)
+    external_risk_guard(mode,account,current,body)
+    today_count=exchange_trades_today(account)
+    if today_count>=min(int(risk['max_trades_per_day']),LIVE_DAILY_TRADE_LIMIT):
+        raise HTTPException(403,f'{mode} daily trade limit reached')
+    candle_key=candle_key or datetime.now(timezone.utc).isoformat()
+    digest=hashlib.sha256(f'{mode}:{symbol}:{candle_key}'.encode()).hexdigest()[:28]
+    client_order_id=f'qp{mode[0].lower()}{digest}'
+    # Record the attempted candle before sending. A timeout must never cause an
+    # automatic retry with a new market order for the same signal.
+    last_entry_candle[entry_key]=candle_key
+    try:
+        write_trading_setting(f'last_entry_{mode}_{symbol}',candle_key)
+        test_result=await client.test_market_order(symbol,'BUY' if side=='LONG' else 'SELL',side,quantity,stop,target,client_order_id)
+        if not isinstance(test_result,dict):raise BingXAPIError(f'{mode} order parameter test was not confirmed')
+        result=await client.place_market_order(symbol,'BUY' if side=='LONG' else 'SELL',side,quantity,stop,target,
+            risk['leverage'],client_order_id=client_order_id)
+        confirmed,verified=await confirm_external_order(mode,client,symbol,side,result,client_order_id)
+        order_id=confirmed.get('orderId') or confirmed.get('orderID') or client_order_id
+        position=next((p for p in verified['positions'] if p.get('symbol')==symbol and p.get('side')==side),None)
+        managed=read_trading_setting(f'{mode.lower()}_bot_positions',{})
+        if not isinstance(managed,dict):managed={}
+        managed[symbol]={'side':side,'stop_loss':position.get('stop_loss') or stop,'take_profit':position.get('take_profit') or target,
+            'client_order_id':client_order_id,'order_id':str(order_id),'opened_at':datetime.now(timezone.utc).isoformat()}
+        write_trading_setting(f'{mode.lower()}_bot_positions',managed)
+        return True
+    except Exception as exc:
+        halt_automated_trading(f'{mode} order confirmation uncertain for {symbol}; automation stopped. Reconcile the BingX account before restarting.')
+        raise exc
+
+async def execute_strategy_order(symbol:str,signal:dict,mode:str,candle_key:str|None=None,account_snapshot:dict|None=None)->bool:
+    in_flight=state.setdefault('entry_in_flight',set())
+    key=f'{mode}:{symbol}'
+    if key in in_flight:return False
+    in_flight.add(key)
+    try:return await _execute_strategy_order(symbol,signal,mode,candle_key,account_snapshot)
+    finally:in_flight.discard(key)
+
+async def monitor_automated_position(mode:str,symbol:str,current:float,account:dict|None=None):
+    managed=read_trading_setting(f'{mode.lower()}_bot_positions',{})
+    if not isinstance(managed,dict) or symbol not in managed:return
+    try:
+        latest=await fetch_klines(symbol,'1m',2,market_base(mode))
+        current=float(latest.iloc[-1].close)
+        prices[symbol]=current
+    except Exception:
+        halt_automated_trading(f'{mode} live price unavailable while monitoring {symbol}; automation stopped safely.')
+        return
+    position=next((p for p in (account or {}).get('positions',[]) if p.get('symbol')==symbol and p.get('side')==managed[symbol].get('side')),None)
+    if not position:
+        managed.pop(symbol,None);write_trading_setting(f'{mode.lower()}_bot_positions',managed);return
+    protection=[o for o in (account or {}).get('open_orders',[]) if isinstance(o,dict) and o.get('symbol')==symbol]
+    has_stop=any('STOP' in str(o.get('type','')).upper() for o in protection)
+    has_target=any('TAKE_PROFIT' in str(o.get('type','')).upper() for o in protection)
+    stop=float(managed[symbol].get('stop_loss') or position.get('stop_loss') or 0)
+    target=float(managed[symbol].get('take_profit') or position.get('take_profit') or 0)
+    side=managed[symbol].get('side')
+    triggered=(side=='LONG' and (current<=stop or current>=target)) or (side=='SHORT' and (current>=stop or current<=target))
+    if not triggered:
+        if not has_stop or not has_target:
+            halt_automated_trading(f'{mode} protection missing for {symbol}; automation stopped. Check BingX TP/SL before restarting.')
+        return
+    client=environment_client(mode)
+    position_id=position.get('positionId')
+    if not position_id:
+        halt_automated_trading(f'{mode} position ID unavailable for {symbol}; automation stopped for manual reconciliation.')
+        return
+    try:
+        close_result=await client.close_position(str(position_id))
+        if not isinstance(close_result,dict) or not (close_result.get('orderId') or close_result.get('positionId')):
+            raise BingXAPIError(f'{mode} TP/SL exit was not confirmed by BingX')
+        exchange_cache.pop(mode,None)
+        refreshed=await exchange_snapshot(mode,force=True)
+        still_open=any(p.get('symbol')==symbol and p.get('side')==side for p in refreshed['positions'])
+        if still_open:raise BingXAPIError(f'{mode} TP/SL exit did not close the exchange position')
+        managed.pop(symbol,None);write_trading_setting(f'{mode.lower()}_bot_positions',managed)
+    except Exception:
+        try:
+            refreshed=await exchange_snapshot(mode,force=True)
+            if not any(p.get('symbol')==symbol and p.get('side')==side for p in refreshed['positions']):
+                managed.pop(symbol,None);write_trading_setting(f'{mode.lower()}_bot_positions',managed);return
+        except Exception:pass
+        halt_automated_trading(f'{mode} TP/SL exit for {symbol} could not be confirmed; automation stopped. Check BingX immediately.')
+        raise
+
 async def cycle():
+    base_url=market_base()
+    ext_mode=state['mode'] if state['mode'] in {'DEMO','LIVE'} else None
+    ext_account=None
+    if state['running'] and ext_mode:
+        try: ext_account=await exchange_snapshot(ext_mode,force=True)
+        except Exception as exc:
+            halt_automated_trading(f'{ext_mode} account sync failed; automation stopped before opening more positions.')
+            if isinstance(exc,(HTTPException,BingXAPIError)):
+                state['errors'].append(exc.detail if isinstance(exc,HTTPException) else str(exc))
     for symbol in SYMBOLS:
         try:
-            df_1h,df_15m,df_5m=await asyncio.gather(fetch_klines(symbol,'1h',300),fetch_klines(symbol,'15m',300),fetch_klines(symbol,'5m',500))
+            df_1h,df_15m,df_5m=await asyncio.gather(fetch_klines(symbol,'1h',300,base_url),fetch_klines(symbol,'15m',300,base_url),fetch_klines(symbol,'5m',500,base_url))
             market_cache[symbol]=df_5m
             signal=analyze_smc(df_1h,df_15m,df_5m,settings.min_signal_score,risk['risk_reward']); state['signals'][symbol]=signal
             if signal.get('price'): prices[symbol]=signal['price']
-            if len(df_5m)>=2:
+            if state['running'] and ext_mode and ext_account and signal.get('price'):
+                await monitor_automated_position(ext_mode,symbol,float(signal['price']),ext_account)
+            if state['mode']=='PAPER' and len(df_5m)>=2:
                 closed=df_5m.iloc[-2]; broker.mark(symbol,float(closed.high),float(closed.low),float(closed.close))
-            if state['running'] and state['mode']=='PAPER' and signal.get('signal') in ('LONG','SHORT'):
+            if state['running'] and state['mode'] in {'PAPER','DEMO','LIVE'} and signal.get('signal') in ('LONG','SHORT'):
+                entry_key=f"{state['mode']}:{symbol}"
                 candle_key=signal.get('candle_time')
-                if candle_key and last_entry_candle.get(symbol)!=candle_key:
-                    opened=broker.open(symbol,signal['signal'],signal['price'],signal['atr'],signal.get('reason'),signal.get('stop_loss'))
+                if candle_key and last_entry_candle.get(entry_key)!=candle_key:
+                    if state['mode']=='PAPER':
+                        opened=broker.open(symbol,signal['signal'],signal['price'],signal['atr'],signal.get('reason'),signal.get('stop_loss'))
+                    else:
+                        opened=await execute_strategy_order(symbol,signal,state['mode'],candle_key,ext_account)
                     if opened:
-                        last_entry_candle[symbol]=candle_key
-                        storage.set_setting('last_entry_'+symbol,candle_key)
+                        if ext_mode:ext_account=await exchange_snapshot(ext_mode)
+                        last_entry_candle[entry_key]=candle_key
+                        storage.set_setting(f"last_entry_{state['mode']}_{symbol}",candle_key)
         except Exception as exc:
-            state['errors'].append(f"{symbol}: {str(exc)}"); state['errors']=state['errors'][-40:]
+            detail=exc.detail if isinstance(exc,HTTPException) else str(exc) if isinstance(exc,BingXAPIError) else f"Unexpected {type(exc).__name__}; details suppressed."
+            state['errors'].append(f"{symbol}: {detail}"); state['errors']=state['errors'][-40:]
     state['last_cycle']=datetime.now(timezone.utc).isoformat()
-    storage.save_equity(broker.balance,broker.equity(prices),broker.unrealized(prices)); await broadcast()
+    if state['mode']=='PAPER': storage.save_equity(broker.balance,broker.equity(prices),broker.unrealized(prices))
+    await broadcast()
 
 async def runner():
     while True:
@@ -89,7 +383,8 @@ async def runner():
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            state['errors'].append(f"Bot cycle: {str(exc)}")
+            detail=exc.detail if isinstance(exc,HTTPException) else str(exc) if isinstance(exc,BingXAPIError) else f"Unexpected {type(exc).__name__}; details suppressed."
+            state['errors'].append(f"Bot cycle: {detail}")
             state['errors']=state['errors'][-40:]
             try: await broadcast()
             except Exception: pass
@@ -98,6 +393,8 @@ async def runner():
 @asynccontextmanager
 async def lifespan(app:FastAPI):
     storage.init_db()
+    saved_environment=storage.get_setting('trading_environment','PAPER')
+    state['mode']=saved_environment if saved_environment in {'PAPER','DEMO'} else 'PAPER'
     # One-time migration: raise legacy 1/2-position defaults to five without
     # overwriting a user's later, intentional risk-control adjustment.
     if not storage.get_setting('max_open_positions_v5_migrated', False):
@@ -113,9 +410,13 @@ async def lifespan(app:FastAPI):
             risk[key]=saved; setattr(settings,key,saved)
     broker.restore()
     for symbol in SYMBOLS:
-        last_entry_candle[symbol]=storage.get_setting('last_entry_'+symbol,None)
+        last_entry_candle[f'PAPER:{symbol}']=storage.get_setting(f'last_entry_PAPER_{symbol}',storage.get_setting('last_entry_'+symbol,None))
+        last_entry_candle[f'DEMO:{symbol}']=storage.get_setting(f'last_entry_DEMO_{symbol}',None)
+        last_entry_candle[f'LIVE:{symbol}']=storage.get_setting(f'last_entry_LIVE_{symbol}',None)
     global bot_task
-    state['running']=bool(storage.get_setting('bot_running', False))
+    saved_bot_running=bool(storage.get_setting('bot_running', False))
+    state['running']=saved_bot_running and state['mode']=='PAPER'
+    if saved_bot_running and state['mode']!='PAPER': storage.set_setting('bot_running',False)
     bot_task=asyncio.create_task(runner()) if state['running'] else None
     yield
     if bot_task and not bot_task.done(): bot_task.cancel()
@@ -201,10 +502,95 @@ class RiskUpdate(BaseModel):
     risk_reward:float|None=Field(None,gt=0.5,le=5)
     taker_fee_rate:float|None=Field(None,ge=0,le=0.01)
 class VSTOrder(BaseModel):
-    symbol:str; side:str; quantity:float=Field(gt=0); stop_loss:float=Field(gt=0); take_profit:float=Field(gt=0); confirm_demo_order:bool=False
+    symbol:str
+    side:str
+    quantity:float=Field(gt=0,allow_inf_nan=False)
+    stop_loss:float=Field(gt=0,allow_inf_nan=False)
+    take_profit:float=Field(gt=0,allow_inf_nan=False)
+    confirm_demo_order:bool=False
+
+class LiveOrder(BaseModel):
+    symbol:str
+    side:str
+    quantity:float=Field(gt=0,allow_inf_nan=False)
+    stop_loss:float=Field(gt=0,allow_inf_nan=False)
+    take_profit:float=Field(gt=0,allow_inf_nan=False)
+    confirm_live_order:bool=False
+    client_order_id:str|None=Field(None,min_length=1,max_length=40,pattern=r'^[A-Za-z0-9_-]+$')
+
+class EnvironmentSwitch(BaseModel):
+    environment:Literal['PAPER','DEMO','LIVE']
+    confirm_live:bool=False
+
+class BotStart(BaseModel):
+    confirm_live_bot:bool=False
+
+def external_risk_guard(mode:str,account:dict,current:float,body):
+    balance=account['equity']
+    if not math.isfinite(balance) or balance<=0: raise HTTPException(503,f'{mode} account equity is unavailable')
+    available=float(account.get('available_margin',balance) or 0)
+    if not math.isfinite(available) or available<=0: raise HTTPException(403,f'{mode} account has no available futures margin')
+    today=datetime.now(timezone.utc).date().isoformat()
+    key=f'{mode.lower()}_day_start_equity'
+    saved=read_trading_setting(key,None)
+    if not isinstance(saved,dict) or saved.get('day')!=today:
+        saved={'day':today,'equity':balance}; write_trading_setting(key,saved)
+    day_start=float(saved.get('equity',balance))
+    if balance<=day_start*(1-risk['daily_loss_limit']): raise HTTPException(403,f'{mode} daily loss limit reached')
+    traded_today=exchange_trades_today(account)
+    if traded_today>=min(int(risk['max_trades_per_day']),LIVE_DAILY_TRADE_LIMIT): raise HTTPException(403,f'{mode} daily trade limit reached')
+    positions=[p for p in account['positions'] if isinstance(p,dict) and abs(float(p.get('positionAmt',0) or 0))>0]
+    if len(positions)>=risk['max_open_positions']: raise HTTPException(403,f'{mode} maximum open positions reached')
+    if any(p.get('symbol')==body.symbol for p in positions): raise HTTPException(409,f'{mode} already has an open position for this symbol')
+    if body.quantity*current>min(balance,available)*risk['leverage']: raise HTTPException(400,'Order exceeds the available-margin leverage exposure limit')
+    estimated_risk=body.quantity*abs(current-body.stop_loss)+body.quantity*(current+body.stop_loss)*risk['taker_fee_rate']
+    if estimated_risk>balance*risk['risk_per_trade']: raise HTTPException(400,'Order exceeds the configured per-trade risk limit')
+
+def exchange_trades_today(account:dict)->int:
+    today_ms=int(datetime.now(timezone.utc).replace(hour=0,minute=0,second=0,microsecond=0).timestamp()*1000)
+    orders=account.get('orders',account.get('trades',[]))
+    matched=set()
+    for item in orders if isinstance(orders,list) else []:
+        if not isinstance(item,dict) or str(item.get('type','')).upper()!='MARKET':continue
+        status=str(item.get('status','')).upper()
+        try: executed=float(item.get('executedQty') or item.get('cumExecQty') or 0)
+        except (TypeError,ValueError): executed=0
+        if status not in {'FILLED','PARTIALLYFILLED','PARTIALLY_FILLED'} and executed<=0:continue
+        if executed<=0:continue
+        if str(item.get('reduceOnly','')).lower()=='true':continue
+        try: timestamp=int(float(item.get('time') or item.get('updateTime') or 0))
+        except (TypeError,ValueError): timestamp=0
+        if timestamp<today_ms:continue
+        identity=str(item.get('orderId') or item.get('clientOrderId') or f"{item.get('symbol')}:{timestamp}:{item.get('side')}")
+        matched.add(identity)
+    return len(matched)
+
+@app.get('/api/environment/status')
+async def environment_status():
+    return {'active':state['mode'],'paper_available':True,'demo_configured':vst.configured,
+            'live_configured':live.configured,'live_enabled':settings.enable_live_trading,
+            'live_warning':'Real funds are at risk in Live Trading.'}
+
+@app.post('/api/environment/switch')
+async def switch_environment(body:EnvironmentSwitch):
+    selected=body.environment
+    if state['running']: raise HTTPException(409,'Stop the paper bot before switching trading environments')
+    if selected=='LIVE':
+        if not body.confirm_live: raise HTTPException(400,'Explicit confirmation is required before switching to Live Trading')
+        if not live.configured: raise HTTPException(503,'Separate BingX live credentials are not configured')
+        if not settings.enable_live_trading: raise HTTPException(403,'Live Trading is disabled by the backend configuration')
+    if selected=='DEMO' and not vst.configured: raise HTTPException(503,'BingX Demo credentials are not configured')
+    if selected in {'DEMO','LIVE'}:
+        await exchange_snapshot(selected,force=True)
+    state['mode']=selected
+    prices.clear(); market_cache.clear(); state['signals'].clear(); exchange_cache.clear()
+    if selected!='LIVE': write_trading_setting('trading_environment',selected)
+    else: write_trading_setting('trading_environment','PAPER')
+    await broadcast()
+    return {'active':selected,'paper_trading_preserved':True}
 
 @app.get('/api/health')
-async def health(): return {"ok":True,"mode":"PAPER","vst_configured":vst.configured,"live_trading":"disabled"}
+async def health(): return {"ok":True,"mode":state['mode'],"vst_configured":vst.configured,"live_trading":"enabled" if state['mode']=='LIVE' else "inactive"}
 @app.get('/api/status')
 async def status(): return await snapshot()
 @app.get('/api/market')
@@ -212,7 +598,8 @@ async def market():
     # Serve the most recent scan cache instead of issuing one exchange request per pair.
     missing=[s for s in SYMBOLS if s not in market_cache]
     if missing:
-        frames=await asyncio.gather(*(fetch_klines(s,settings.timeframe,500) for s in missing),return_exceptions=True)
+        base_url=market_base()
+        frames=await asyncio.gather(*(fetch_klines(s,settings.timeframe,500,base_url) for s in missing),return_exceptions=True)
         for symbol, frame in zip(missing,frames):
             if not isinstance(frame,Exception): market_cache[symbol]=frame
     out={}
@@ -229,7 +616,8 @@ async def market_detail(symbol:str):
         df_5m=market_cache.get(symbol)
         signal=state['signals'].get(symbol)
         if df_5m is None or signal is None:
-            df_1h,df_15m,df_5m=await asyncio.gather(fetch_klines(symbol,'1h',300),fetch_klines(symbol,'15m',300),fetch_klines(symbol,'5m',500))
+            base_url=market_base()
+            df_1h,df_15m,df_5m=await asyncio.gather(fetch_klines(symbol,'1h',300,base_url),fetch_klines(symbol,'15m',300,base_url),fetch_klines(symbol,'5m',500,base_url))
             signal=analyze_smc(df_1h,df_15m,df_5m,settings.min_signal_score,risk['risk_reward'])
             market_cache[symbol]=df_5m; state['signals'][symbol]=signal
             if signal.get('price') is not None: prices[symbol]=signal['price']
@@ -242,18 +630,30 @@ async def market_detail(symbol:str):
         raise HTTPException(502,f'Market detail unavailable for {symbol}: {exc}')
 
 @app.post('/api/bot/start')
-async def start_bot():
+async def start_bot(body:BotStart):
+    if state['mode']=='DEMO' and not settings.enable_vst_orders: raise HTTPException(403,'Demo bot orders are disabled by backend configuration')
+    if state['mode']=='LIVE':
+        if not settings.enable_live_trading: raise HTTPException(403,'Live Trading is disabled by backend configuration')
+        if not body.confirm_live_bot: raise HTTPException(400,'Confirm live bot automation before starting')
+    if state['mode'] in {'DEMO','LIVE'}:
+        account=await exchange_snapshot(state['mode'],force=True)
+        if account['equity']<=0 or account['available_margin']<=0:
+            raise HTTPException(403,f"{state['mode']} automated trading requires positive BingX equity and available margin")
+        if exchange_trades_today(account)>=min(int(risk['max_trades_per_day']),LIVE_DAILY_TRADE_LIMIT):
+            raise HTTPException(403,f"{state['mode']} daily trade limit reached")
+    state['safety_halt']=False
     if not state['running']:
         state['running']=True
-        storage.set_setting('bot_running', True)
+        write_trading_setting('bot_running', True)
     global bot_task
     if bot_task is None or bot_task.done():
         bot_task=asyncio.create_task(runner())
-    return {"running":True,"mode":state['mode'],"trades_today":broker.trades_today,"max_trades_per_day":settings.max_trades_per_day}
+    risk_state=await get_risk()
+    return {"running":True,"mode":state['mode'],"trades_today":risk_state['trades_today'],"max_trades_per_day":risk_state['max_trades_per_day']}
 @app.post('/api/bot/stop')
 async def stop_bot():
     state['running']=False
-    storage.set_setting('bot_running', False)
+    write_trading_setting('bot_running', False)
     global bot_task
     if bot_task and not bot_task.done():
         bot_task.cancel()
@@ -261,19 +661,39 @@ async def stop_bot():
         except asyncio.CancelledError: pass
     bot_task=None
     await broadcast()
-    return {"running":False,"mode":state['mode'],"trades_today":broker.trades_today,"max_trades_per_day":settings.max_trades_per_day}
+    risk_state=await get_risk()
+    return {"running":False,"mode":state['mode'],"trades_today":risk_state['trades_today'],"max_trades_per_day":risk_state['max_trades_per_day']}
 @app.post('/api/bot/scan')
 async def scan_now(): await cycle(); return await snapshot()
 @app.get('/api/positions')
-async def positions(): return [p.__dict__ for p in broker.positions]
+async def positions():
+    return (await exchange_snapshot(state['mode']))['positions'] if state['mode'] in {'DEMO','LIVE'} else [p.__dict__ for p in broker.positions]
 @app.get('/api/trades')
-async def trades(limit:int=500): return storage.get_trades(max(1,min(limit,1000)))
+async def trades(limit:int=500):
+    return (await exchange_snapshot(state['mode']))['trades'][:max(1,min(limit,500))] if state['mode'] in {'DEMO','LIVE'} else storage.get_trades(max(1,min(limit,1000)))
 @app.get('/api/equity')
-async def equity(): return storage.get_equity(500)
+async def equity(): return storage.get_equity(500) if state['mode']=='PAPER' else (await exchange_snapshot(state['mode']))['equity_history']
 @app.get('/api/strategy')
 async def strategy(): return {"signals":state['signals'],"timeframes":{"trend":"1h","setup":"15m","entry":"5m"},"definitions":{"trend":"1H EMA 50/200 and price alignment","liquidity":"5M swing liquidity sweep","structure":"5M market structure shift / BOS","displacement":"ATR-scaled directional candle","fvg":"Three-candle fair value gap","order_block":"Recent opposing candle proxy","premium_discount":"15M dealing range equilibrium"},"threshold":settings.min_signal_score}
 @app.get('/api/risk')
 async def get_risk():
+    if state['mode'] in {'DEMO','LIVE'}:
+        account=await exchange_snapshot(state['mode'])
+        today=datetime.now(timezone.utc).date().isoformat(); key=f"{state['mode'].lower()}_day_start_equity"; saved=read_trading_setting(key,None)
+        if not isinstance(saved,dict) or saved.get('day')!=today:
+            saved={'day':today,'equity':account['equity']}; write_trading_setting(key,saved)
+        traded_today=exchange_trades_today(account)
+        if account.get('trade_history_source')=='fills':
+            midnight_ms=int(datetime.now(timezone.utc).replace(hour=0,minute=0,second=0,microsecond=0).timestamp()*1000)
+            daily_pnl=0.0
+            for item in account['trades']:
+                if not isinstance(item,dict):continue
+                try:
+                    if int(float(item.get('time') or 0))>=midnight_ms:
+                        daily_pnl+=float(item.get('realizedPnl') or 0)+float(item.get('fee') or 0)
+                except (TypeError,ValueError):continue
+        else:daily_pnl=account['equity']-float(saved.get('equity',account['equity']))
+        return {**risk,'trades_today':traded_today,'max_trades_per_day':min(int(risk['max_trades_per_day']),LIVE_DAILY_TRADE_LIMIT),'daily_realized_pnl':daily_pnl,'daily_loss_limit_cash':float(saved.get('equity',account['equity']))*risk['daily_loss_limit'],'open_positions':len(account['positions']),'max_open_positions':risk['max_open_positions'],'risk_status':'BLOCKED' if daily_pnl<=-(float(saved.get('equity',account['equity']))*risk['daily_loss_limit']) else 'NORMAL'}
     broker._roll_day()
     return {**risk,"trades_today":broker.trades_today,"daily_realized_pnl":broker.realized_today,"daily_loss_limit_cash":settings.starting_balance*risk['daily_loss_limit'],"open_positions":len(broker.positions),"max_open_positions":risk['max_open_positions'],"risk_status":"BLOCKED" if broker.realized_today<=-(settings.starting_balance*risk['daily_loss_limit']) else "NORMAL"}
 @app.put('/api/risk')
@@ -284,29 +704,99 @@ async def update_risk(body:RiskUpdate):
 @app.post('/api/backtest/{symbol}')
 async def backtest(symbol:str,limit:int=1000):
     if symbol not in SYMBOLS: raise HTTPException(400,'Unsupported symbol')
-    df=await fetch_klines(symbol,settings.timeframe,min(max(limit,300),1500))
+    df=await fetch_klines(symbol,settings.timeframe,min(max(limit,300),1500),market_base())
     return run_backtest(df,settings.starting_balance,risk['risk_per_trade'],risk['taker_fee_rate'],risk['leverage'],risk['sl_atr_multiplier'],risk['risk_reward'])
 @app.get('/api/vst/status')
-async def vst_status(): return {"configured":vst.configured,"environment":"VST TESTNET","base_url":"https://open-api-vst.bingx.com","orders_enabled":settings.enable_vst_orders,"live_trading_supported":False,"key_hint":(vst.api_key[:4]+'…'+vst.api_key[-3:] if vst.api_key else None)}
+async def vst_status():
+    return {"configured":vst.configured,"environment":"VST TESTNET","orders_enabled":settings.enable_vst_orders,
+            "live_credentials_configured":live.configured,"live_enabled":settings.enable_live_trading,
+            "live_trading_enabled":state['mode']=='LIVE',
+            "live_trading_supported":True,"paper_trading_enabled":True}
 @app.post('/api/vst/test')
 async def vst_test():
+    if state['mode']!='DEMO': raise HTTPException(409,'Select Demo Trading before testing the demo account')
     try: return {"ok":True,"environment":"VST TESTNET","balance":await vst.account_balance()}
-    except Exception as e: raise HTTPException(400,str(e))
+    except BingXAPIError as e: raise HTTPException(502,str(e))
+    except Exception: raise HTTPException(502,"BingX VST connection failed")
 @app.get('/api/vst/positions')
 async def vst_positions():
+    if state['mode']!='DEMO': raise HTTPException(409,'Select Demo Trading before reading demo positions')
     try: return await vst.positions()
-    except Exception as e: raise HTTPException(400,str(e))
+    except BingXAPIError as e: raise HTTPException(502,str(e))
+    except Exception: raise HTTPException(502,"BingX VST positions are unavailable")
+@app.get('/api/vst/market')
+async def vst_market(symbol:str|None=None):
+    if state['mode']!='DEMO': raise HTTPException(409,'Select Demo Trading before reading demo market data')
+    if symbol is not None and symbol not in SYMBOLS: raise HTTPException(400,'Unsupported symbol')
+    return {key:value for key,value in prices.items() if symbol is None or key==symbol}
 @app.post('/api/vst/order')
 async def vst_order(body:VSTOrder):
+    if state['mode']!='DEMO': raise HTTPException(409,'Select Demo Trading before placing demo orders')
     if not settings.enable_vst_orders: raise HTTPException(403,'VST order placement is disabled. Set ENABLE_VST_ORDERS=true in backend/.env to explicitly enable simulated orders.')
     if not body.confirm_demo_order: raise HTTPException(400,'Explicit demo-order confirmation is required')
     if body.symbol not in SYMBOLS or body.side not in ('LONG','SHORT'): raise HTTPException(400,'Unsupported symbol or side')
-    if body.side=='LONG' and not (body.stop_loss<body.take_profit): raise HTTPException(400,'LONG requires stop-loss below take-profit')
-    if body.side=='SHORT' and not (body.stop_loss>body.take_profit): raise HTTPException(400,'SHORT requires stop-loss above take-profit')
     try:
-        result=await vst.place_market_order(body.symbol,'BUY' if body.side=='LONG' else 'SELL',body.side,body.quantity,body.stop_loss,body.take_profit,risk['leverage'])
-        return {"accepted":True,"environment":"VST TESTNET","result":result,"note":"Order acceptance is not proof of fill. Reconcile against VST positions and order history."}
-    except Exception as e: raise HTTPException(400,str(e))
+        frame=await fetch_klines(body.symbol,'1m',2,market_base('DEMO'))
+        current=float(frame.iloc[-1].close)
+        if not math.isfinite(current) or current<=0: raise ValueError('invalid current market price')
+        prices[body.symbol]=current
+    except Exception: raise HTTPException(503,'Current BingX market price is unavailable')
+    if body.side=='LONG' and not (body.stop_loss<current<body.take_profit):
+        raise HTTPException(400,f'LONG requires stop-loss < current price ({current:g}) < take-profit')
+    if body.side=='SHORT' and not (body.stop_loss>current>body.take_profit):
+        raise HTTPException(400,f'SHORT requires stop-loss > current price ({current:g}) > take-profit')
+    try:
+        account=await exchange_snapshot('DEMO',force=True)
+        external_risk_guard('DEMO',account,current,body)
+        client_order_id=f"qpd{hashlib.sha256(f'{body.symbol}:{body.side}:{datetime.now(timezone.utc).timestamp()}'.encode()).hexdigest()[:28]}"
+        await vst.test_market_order(body.symbol,'BUY' if body.side=='LONG' else 'SELL',body.side,body.quantity,body.stop_loss,body.take_profit,client_order_id)
+        result=await vst.place_market_order(body.symbol,'BUY' if body.side=='LONG' else 'SELL',body.side,body.quantity,body.stop_loss,body.take_profit,risk['leverage'],client_order_id=client_order_id)
+        confirmed,_=await confirm_external_order('DEMO',vst,body.symbol,body.side,result,client_order_id)
+        exchange_cache.pop('DEMO',None)
+        return {"accepted":True,"confirmed":True,"environment":"VST TESTNET","result":confirmed}
+    except HTTPException: raise
+    except BingXAPIError as e: raise HTTPException(502,str(e))
+    except (TypeError,ValueError): raise HTTPException(502,'BingX VST returned malformed position data')
+    except Exception: raise HTTPException(502,'BingX VST order request failed')
+
+@app.post('/api/live/test')
+async def live_test():
+    if state['mode']!='LIVE': raise HTTPException(409,'Select Live Trading before testing the live account')
+    return {'ok':True,'environment':'LIVE','asset':'USDT','account':await exchange_snapshot('LIVE',force=True)}
+
+@app.post('/api/live/order')
+async def live_order(body:LiveOrder):
+    if state['mode']!='LIVE': raise HTTPException(409,'Select Live Trading before placing live orders')
+    if not settings.enable_live_trading: raise HTTPException(403,'Live Trading is disabled by the backend configuration')
+    if not body.confirm_live_order: raise HTTPException(400,'Explicit confirmation is required for every live order')
+    if body.symbol not in SYMBOLS or body.side not in ('LONG','SHORT'): raise HTTPException(400,'Unsupported symbol or side')
+    try:
+        frame=await fetch_klines(body.symbol,'1m',2,market_base('LIVE'))
+        current=float(frame.iloc[-1].close)
+        if not math.isfinite(current) or current<=0: raise ValueError('invalid current market price')
+        prices[body.symbol]=current
+    except Exception: raise HTTPException(503,'Current live BingX market price is unavailable')
+    if body.side=='LONG' and not body.stop_loss<current<body.take_profit: raise HTTPException(400,f'LONG requires stop-loss < current price ({current:g}) < take-profit')
+    if body.side=='SHORT' and not body.stop_loss>current>body.take_profit: raise HTTPException(400,f'SHORT requires stop-loss > current price ({current:g}) > take-profit')
+    try:
+        account=await exchange_snapshot('LIVE',force=True)
+        external_risk_guard('LIVE',account,current,body)
+        client_order_id=body.client_order_id or f"qpm{hashlib.sha256(f'{body.symbol}:{body.side}:{datetime.now(timezone.utc).timestamp()}'.encode()).hexdigest()[:28]}"
+        pending=read_trading_setting('live_pending_client_orders',[])
+        if not isinstance(pending,list):pending=[]
+        if client_order_id in pending or any(str(o.get('clientOrderId',''))==client_order_id for o in account.get('orders',[]) if isinstance(o,dict)):
+            raise HTTPException(409,'This Live order identifier was already submitted or is awaiting reconciliation')
+        await live.test_market_order(body.symbol,'BUY' if body.side=='LONG' else 'SELL',body.side,body.quantity,body.stop_loss,body.take_profit,client_order_id)
+        pending.append(client_order_id);write_trading_setting('live_pending_client_orders',pending[-100:])
+        result=await live.place_market_order(body.symbol,'BUY' if body.side=='LONG' else 'SELL',body.side,body.quantity,body.stop_loss,body.take_profit,risk['leverage'],client_order_id=client_order_id)
+        confirmed,_=await confirm_external_order('LIVE',live,body.symbol,body.side,result,client_order_id)
+        pending.remove(client_order_id);write_trading_setting('live_pending_client_orders',pending)
+        exchange_cache.pop('LIVE',None)
+        return {'accepted':True,'confirmed':True,'environment':'LIVE','result':confirmed}
+    except HTTPException: raise
+    except BingXAPIError as exc: raise HTTPException(502,str(exc))
+    except (TypeError,ValueError): raise HTTPException(502,'BingX live account data was invalid')
+    except Exception: raise HTTPException(502,'BingX live order request failed')
 @app.websocket('/ws')
 async def websocket_endpoint(ws:WebSocket):
     try:

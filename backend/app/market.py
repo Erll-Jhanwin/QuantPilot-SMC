@@ -17,10 +17,10 @@ STALE_FALLBACK_SECONDS = 120.0
 MAX_CONCURRENT_REQUESTS = 3
 MAX_ATTEMPTS = 4
 
-_cache: dict[tuple[str, str, int], tuple[float, pd.DataFrame]] = {}
+_cache: dict[tuple, tuple[float, pd.DataFrame]] = {}
 _clients: WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = WeakKeyDictionary()
 _semaphores: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
-_inflight: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, str, int], asyncio.Task]] = WeakKeyDictionary()
+_inflight: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple, asyncio.Task]] = WeakKeyDictionary()
 
 
 class _RetryableMarketError(RuntimeError):
@@ -45,7 +45,7 @@ def _get_loop_semaphore(loop: asyncio.AbstractEventLoop) -> asyncio.Semaphore:
     return sem
 
 
-def _get_loop_inflight(loop: asyncio.AbstractEventLoop) -> dict[tuple[str, str, int], asyncio.Task]:
+def _get_loop_inflight(loop: asyncio.AbstractEventLoop) -> dict[tuple, asyncio.Task]:
     inflight = _inflight.get(loop)
     if inflight is None:
         inflight = {}
@@ -115,8 +115,8 @@ def _retry_delay(attempt: int, retry_after: float | None = None) -> float:
     return delay
 
 
-async def _fetch_once(client: httpx.AsyncClient, symbol: str, interval: str, limit: int) -> pd.DataFrame:
-    url = f"{BASE_URL}/openApi/swap/v3/quote/klines"
+async def _fetch_once(client: httpx.AsyncClient, symbol: str, interval: str, limit: int, base_url: str) -> pd.DataFrame:
+    url = f"{base_url.rstrip('/')}/openApi/swap/v3/quote/klines"
     response = await client.get(
         url,
         params={"symbol": symbol, "interval": interval, "limit": limit},
@@ -136,8 +136,8 @@ async def _fetch_once(client: httpx.AsyncClient, symbol: str, interval: str, lim
     return _parse_klines_payload(symbol, payload)
 
 
-async def _fetch_with_retry(loop: asyncio.AbstractEventLoop, symbol: str, interval: str, limit: int) -> pd.DataFrame:
-    key = (symbol, interval, limit)
+async def _fetch_with_retry(loop: asyncio.AbstractEventLoop, symbol: str, interval: str, limit: int, base_url: str) -> pd.DataFrame:
+    key = (symbol, interval, limit) if base_url.rstrip('/') == BASE_URL else (base_url.rstrip('/'), symbol, interval, limit)
     client = _get_loop_client(loop)
     sem = _get_loop_semaphore(loop)
     last_exc: Exception | None = None
@@ -145,7 +145,7 @@ async def _fetch_with_retry(loop: asyncio.AbstractEventLoop, symbol: str, interv
     for attempt in range(MAX_ATTEMPTS):
         try:
             async with sem:
-                df = await _fetch_once(client, symbol, interval, limit)
+                df = await _fetch_once(client, symbol, interval, limit, base_url)
             _cache[key] = (time.monotonic(), df)
             return df
         except (_RetryableMarketError, httpx.TimeoutException, httpx.TransportError) as exc:
@@ -162,8 +162,9 @@ async def _fetch_with_retry(loop: asyncio.AbstractEventLoop, symbol: str, interv
     raise RuntimeError(str(last_exc)) from last_exc
 
 
-async def fetch_klines(symbol: str, interval: str = "15m", limit: int = 300) -> pd.DataFrame:
-    key = (symbol, interval, limit)
+async def fetch_klines(symbol: str, interval: str = "15m", limit: int = 300, base_url: str = BASE_URL) -> pd.DataFrame:
+    base_url = base_url.rstrip("/")
+    key = (symbol, interval, limit) if base_url == BASE_URL else (base_url, symbol, interval, limit)
     ttl = CACHE_TTL_BY_INTERVAL.get(interval, DEFAULT_CACHE_TTL)
     cached = _cache.get(key)
     if cached is not None and (time.monotonic() - cached[0]) <= ttl:
@@ -174,7 +175,7 @@ async def fetch_klines(symbol: str, interval: str = "15m", limit: int = 300) -> 
     task = inflight.get(key)
     created = False
     if task is None:
-        task = asyncio.create_task(_fetch_with_retry(loop, symbol, interval, limit))
+        task = asyncio.create_task(_fetch_with_retry(loop, symbol, interval, limit, base_url))
         inflight[key] = task
         created = True
     try:

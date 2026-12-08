@@ -4,6 +4,46 @@ from typing import Optional
 from .config import settings
 from . import storage
 
+def build_position_plan(side, price, atr, equity, structural_stop=None, risk_budget=None, target_profit_cash=None, max_quantity=None):
+    """Shared Paper/exchange sizing and bracket calculation."""
+    if side not in ('LONG', 'SHORT') or price <= 0 or atr <= 0 or equity <= 0:
+        return None
+    risk_budget = equity * settings.risk_per_trade if risk_budget is None else float(risk_budget)
+    direction = 1 if side == 'LONG' else -1
+    fallback_distance = atr * settings.sl_atr_multiplier
+    stop = float(structural_stop) if structural_stop is not None else price - direction * fallback_distance
+    if (side == 'LONG' and not 0 < stop < price) or (side == 'SHORT' and stop <= price):
+        stop = price - direction * fallback_distance
+    stop_distance = abs(price - stop)
+    fee = settings.taker_fee_rate
+    risk_per_unit = stop_distance + fee * (price + stop)
+    if risk_per_unit <= 0:
+        return None
+    quantity = min(risk_budget / risk_per_unit, (equity * settings.leverage) / price)
+    if max_quantity is not None:
+        quantity = min(quantity, float(max_quantity))
+    if quantity <= 0:
+        return None
+    actual_risk = quantity * risk_per_unit
+    if target_profit_cash is not None:
+        target_cash = float(target_profit_cash)
+        if side == 'LONG':
+            target = (target_cash / quantity + price * (1 + fee)) / (1 - fee)
+        else:
+            target = (price * (1 - fee) - target_cash / quantity) / (1 + fee)
+    elif side == 'LONG':
+        target = (price * (1 + fee) + settings.risk_reward * actual_risk / quantity) / (1 - fee)
+    else:
+        target = (price * (1 - fee) - settings.risk_reward * actual_risk / quantity) / (1 + fee)
+    if (side == 'LONG' and target <= price) or (side == 'SHORT' and target >= price):
+        return None
+    entry_fee = price * quantity * fee
+    expected_profit = abs(target - price) * quantity - entry_fee - target * quantity * fee
+    expected_loss = stop_distance * quantity + entry_fee + stop * quantity * fee
+    return {'quantity': quantity, 'stop_loss': stop, 'take_profit': target,
+            'risk_amount': actual_risk, 'expected_profit': expected_profit,
+            'expected_loss': expected_loss, 'entry_fee': entry_fee}
+
 @dataclass
 class Position:
     id:int; symbol:str; side:str; entry:float; quantity:float; stop_loss:float; take_profit:float; opened_at:str
@@ -37,30 +77,12 @@ class PaperBroker:
         if len(self.positions)>=settings.max_open_positions or any(p.symbol==symbol for p in self.positions): return None
         if self.trades_today >= settings.max_trades_per_day: return None
         if self.realized_today<=-(settings.starting_balance*settings.daily_loss_limit) or price<=0 or atr<=0: return None
-        if side not in ('LONG','SHORT'): return None
-        equity=self.equity(); risk_budget=equity*settings.risk_per_trade
-        direction=1 if side=='LONG' else -1
-        fallback_distance=atr*settings.sl_atr_multiplier
-        proposed_stop=float(structural_stop) if structural_stop is not None else price-direction*fallback_distance
-        if (side=='LONG' and not 0 < proposed_stop < price) or (side=='SHORT' and proposed_stop <= price):
-            proposed_stop=price-direction*fallback_distance
-        stop_distance=abs(price-proposed_stop)
-        fee=settings.taker_fee_rate
-        # Size to the requested NET loss after entry and stop-exit fees.
-        risk_per_unit=stop_distance + fee*(price+proposed_stop)
-        qty=min(risk_budget/risk_per_unit,(equity*settings.leverage)/price)
-        if qty<=0:return None
-        sl=proposed_stop
-        actual_risk=qty*risk_per_unit
-        # Solve target price so estimated net profit after entry/exit fees is R times risk.
-        if side=='LONG':
-            tp=(price*(1+fee)+settings.risk_reward*actual_risk/qty)/(1-fee)
-        else:
-            tp=(price*(1-fee)-settings.risk_reward*actual_risk/qty)/(1+fee)
-        if (side=='LONG' and tp<=price) or (side=='SHORT' and tp>=price): return None
-        entry_fee=price*qty*fee
-        expected_profit=abs(tp-price)*qty-(entry_fee+tp*qty*fee)
-        expected_loss=stop_distance*qty+entry_fee+sl*qty*fee
+        equity=self.equity()
+        plan=build_position_plan(side,price,atr,equity,structural_stop)
+        if not plan:return None
+        qty=plan['quantity']; sl=plan['stop_loss']; tp=plan['take_profit']
+        actual_risk=plan['risk_amount']; entry_fee=plan['entry_fee']
+        expected_profit=plan['expected_profit']; expected_loss=plan['expected_loss']
         self.balance-=entry_fee
         p=Position(self.next_id,symbol,side,price,qty,sl,tp,datetime.now(timezone.utc).isoformat(),entry_fee,actual_risk,expected_profit,expected_loss,signal)
         self.next_id+=1; self.trades_today+=1; self.positions.append(p); self.persist(); return asdict(p)

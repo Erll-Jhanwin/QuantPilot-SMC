@@ -136,3 +136,28 @@ def test_fetch_klines_raises_immediately_on_non_retryable_error():
             await market.close_client()
 
     asyncio.run(run())
+
+
+def test_market_cache_is_isolated_by_bingx_environment():
+    market.clear_cache()
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        rows = _kline_rows(2)
+        if request.url.host == "open-api-vst.bingx.com":
+            rows[-1]["close"] = 123.0
+        return httpx.Response(200, json={"code": 0, "data": rows})
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        market._clients[loop] = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            live = await market.fetch_klines("BTC-USDT", "1m", 2, "https://open-api.bingx.com")
+            demo = await market.fetch_klines("BTC-USDT", "1m", 2, "https://open-api-vst.bingx.com")
+            assert float(live.iloc[-1].close) != float(demo.iloc[-1].close)
+            assert calls == ["open-api.bingx.com", "open-api-vst.bingx.com"]
+        finally:
+            await market.close_client()
+
+    asyncio.run(run())

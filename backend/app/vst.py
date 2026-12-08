@@ -64,7 +64,11 @@ class BingXClient:
             raise BingXAPIError(f"{self.environment} returned an invalid response")
         code = payload.get("code")
         if code not in (0, "0", None):
-            if str(code) in {"100001", "100003", "100004", "100005", "100007", "100412", "100413", "100419", "100421"}:
+            if str(code) == "100419":
+                raise BingXAPIError(
+                    f"{self.environment} rejected the request because this server's outbound IP is not in the API key whitelist (code {code})"
+                )
+            if str(code) in {"100001", "100003", "100004", "100005", "100007", "100412", "100413", "100421"}:
                 raise BingXAPIError(f"{self.environment} rejected the API credentials, signature, or permissions (code {code})")
             raise BingXAPIError(f"{self.environment} request failed (code {code})")
         return payload.get("data", payload)

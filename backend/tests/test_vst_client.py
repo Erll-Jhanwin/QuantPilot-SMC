@@ -77,6 +77,31 @@ def test_exchange_auth_failure_is_sanitized(monkeypatch):
     assert "sensitive" not in str(error.value)
 
 
+def test_exchange_ip_whitelist_error_has_specific_actionable_message(monkeypatch):
+    class FakeResponse:
+        status_code = 200
+        is_error = False
+
+        def json(self):
+            return {"code": 100419, "msg": "private exchange response"}
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def request(self, *_args, **_kwargs):
+            return FakeResponse()
+
+    monkeypatch.setattr("app.vst.httpx.AsyncClient", lambda **_kwargs: FakeClient())
+    client = BingXClient("private-key", "private-secret", "https://open-api-vst.bingx.com", "BingX VST")
+    with pytest.raises(BingXAPIError, match="outbound IP.*not in the API key whitelist.*100419") as error:
+        asyncio.run(client.account_balance())
+    assert "private exchange response" not in str(error.value)
+
+
 def test_vst_order_schema_accepts_ticket_payload_and_rejects_empty_or_non_finite_prices():
     valid_payload = {
         "symbol": "BTC-USDT",

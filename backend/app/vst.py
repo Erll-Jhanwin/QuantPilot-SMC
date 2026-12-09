@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import json
+import asyncio
 import re
 import time
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_UP
@@ -14,6 +15,8 @@ from .config import settings
 VST_BASE = "https://open-api-vst.bingx.com"
 LIVE_BASE = "https://open-api.bingx.com"
 TIMEOUT_SECONDS = 10.0
+MAX_READ_ATTEMPTS = 3
+RETRYABLE_EXCHANGE_CODES = {"100500", "109500", "110500"}
 
 
 class BingXAPIError(RuntimeError):
@@ -252,25 +255,58 @@ class BingXClient:
         self._check_order_retry_cooldown(fingerprint)
         query = self._signed_query(params)
         headers = {"X-BX-APIKEY": self._api_key, "X-SOURCE-KEY": "BX-AI-SKILL"}
-        # Keep credentials and exchange response bodies out of exceptions/logs.
-        try:
-            async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS, follow_redirects=False) as client:
-                response = await client.request(method, f"{self.base_url}{path}?{query}", headers=headers)
-        except httpx.TimeoutException as exc:
-            raise BingXAPIError(f"{self.environment} request timed out; order outcome may be unknown") from None
-        except httpx.TransportError as exc:
-            raise BingXAPIError(f"{self.environment} network request failed; order outcome may be unknown") from None
-        try:
-            payload = response.json()
-        except (ValueError, json.JSONDecodeError):
-            if response.status_code in (401, 403):
+        # Reads are safe to retry. Never replay a write: a timeout or 5xx can
+        # happen after BingX accepted it, so callers must reconcile by order ID.
+        is_read = method.upper() in {"GET", "HEAD"}
+        attempts = MAX_READ_ATTEMPTS if is_read else 1
+        payload = None
+        response = None
+        code = None
+        last_transport_error = None
+        for attempt in range(attempts):
+            try:
+                async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS, follow_redirects=False) as client:
+                    response = await client.request(method, f"{self.base_url}{path}?{query}", headers=headers)
+                try:
+                    payload = response.json()
+                except (ValueError, json.JSONDecodeError):
+                    payload = None
+                code = payload.get("code") if isinstance(payload, dict) else None
+                retryable = (
+                    is_read and attempt + 1 < attempts and (
+                        code is not None and str(code) in RETRYABLE_EXCHANGE_CODES
+                        or response.status_code >= 500
+                        or payload is None and not response.is_error
+                    )
+                )
+                if not retryable:
+                    break
+            except httpx.TimeoutException:
+                last_transport_error = "timed out"
+                if not is_read or attempt + 1 >= attempts:
+                    outcome = "request timed out" if is_read else "request timed out; order outcome may be unknown"
+                    raise BingXAPIError(f"{self.environment} {method.upper()} {path} {outcome}") from None
+            except httpx.TransportError:
+                last_transport_error = "network request failed"
+                if not is_read or attempt + 1 >= attempts:
+                    outcome = "network request failed" if is_read else "network request failed; order outcome may be unknown"
+                    raise BingXAPIError(f"{self.environment} {method.upper()} {path} {outcome}") from None
+            if attempt + 1 < attempts:
+                await asyncio.sleep(min(0.25 * (2 ** attempt), 1.0))
+        if last_transport_error and response is None:
+            raise BingXAPIError(f"{self.environment} {last_transport_error}") from None
+        if payload is None:
+            if response and response.status_code in (401, 403):
                 raise BingXAPIError(f"{self.environment} rejected the API credentials or permissions (HTTP {response.status_code})") from None
-            raise BingXAPIError(f"{self.environment} returned an invalid response (HTTP {response.status_code})") from None
+            raise BingXAPIError(f"{self.environment} returned an invalid response (HTTP {response.status_code if response else 'unknown'})") from None
         if not isinstance(payload, dict):
             raise BingXAPIError(f"{self.environment} returned an invalid response")
         code = payload.get("code")
         if code not in (0, "0", None):
             safe_msg = self._safe_exchange_message(payload.get("msg"))
+            if str(code) == "109500":
+                retry_note = "; read retries exhausted; safe to retry this read later" if is_read else "; do not replay the write until its clientOrderId has been reconciled"
+                raise BingXAPIError(f"{self.environment} {method.upper()} {path} failed (code {code}){': ' + safe_msg if safe_msg else ''}{retry_note}", code)
             if str(code) == "109400":
                 if fingerprint:
                     self._invalid_order_requests[fingerprint] = time.monotonic() + 60
@@ -281,8 +317,9 @@ class BingXClient:
                 , code)
             if str(code) in {"100001", "100003", "100004", "100005", "100007", "100412", "100413", "100421"}:
                 raise BingXAPIError(f"{self.environment} rejected the API credentials, signature, or permissions (code {code})", code)
-            raise BingXAPIError(f"{self.environment} request failed (code {code}){': ' + safe_msg if safe_msg else ''}", code)
-        if response.is_error:
+            retry_note = "; BingX may be temporarily unavailable, retry the read later" if str(code) in RETRYABLE_EXCHANGE_CODES else ""
+            raise BingXAPIError(f"{self.environment} request failed (code {code}){': ' + safe_msg if safe_msg else ''}{retry_note}", code)
+        if response and response.is_error:
             raise BingXAPIError(f"{self.environment} returned HTTP {response.status_code}")
         return payload.get("data", payload)
 
@@ -328,7 +365,7 @@ class BingXClient:
     async def close_position(self, position_id: str):
         return await self.request("POST", "/openApi/swap/v1/trade/closePosition", {"positionId": str(position_id)})
 
-    async def place_market_order(self, symbol, side, position_side, quantity, stop_loss, take_profit, leverage=2, client_order_id=None, reference_price=None):
+    async def place_market_order(self, symbol, side, position_side, quantity, stop_loss, take_profit, leverage=2, client_order_id=None, reference_price=None, before_submit=None):
         mode = await self.position_mode()
         raw_mode = mode.get("dualSidePosition") if isinstance(mode, dict) else None
         if isinstance(raw_mode, bool):
@@ -376,6 +413,8 @@ class BingXClient:
         }
         if client_order_id:
             params["clientOrderId"] = client_order_id
+        if before_submit:
+            before_submit()
         return await self.request("POST", "/openApi/swap/v2/trade/order", params)
 
     async def test_market_order(self, symbol, side, position_side, quantity, stop_loss, take_profit, client_order_id=None, reference_price=None):

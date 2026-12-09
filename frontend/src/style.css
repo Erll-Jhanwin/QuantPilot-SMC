@@ -167,6 +167,7 @@ tbody tr:hover{background:#121e2d}
 .confirm-check input{width:18px;height:18px;flex:0 0 18px;accent-color:var(--accent-strong)}
 .vst-card>p,.vst-card-head p{font-size:11px;color:var(--text-secondary);line-height:1.55}
 .connection{font-size:10px;padding:6px 8px}
+.connection.connected{background:#15372c;color:#6cdaa7}.connection.recovering{background:#392c1c;color:#e4b66e}.bot-runtime-connection{color:#71d8a8;font-size:10px;margin:8px 0 0}.bot-runtime-connection.recovering{color:#e4b66e}
 .vst-details>div,.settings-rows>div{padding:12px 0;font-size:11px;border-color:var(--border-quiet)}
 .vst-details span,.settings-rows span{color:var(--text-secondary)}
 .vst-details b,.settings-rows b{font-size:11px;color:#e0e8f2;text-align:right}

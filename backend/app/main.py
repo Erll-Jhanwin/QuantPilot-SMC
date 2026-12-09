@@ -16,7 +16,8 @@ from .vst import vst, live, BingXAPIError
 
 BOT_ENVIRONMENTS=('PAPER','DEMO','LIVE')
 state={"running":False,"last_cycle":None,"errors":[],"signals":{},"mode":"PAPER",
-       "bot_environment":None,"bot_states":{mode:{"status":"STOPPED","error":None} for mode in BOT_ENVIRONMENTS}}
+       "bot_environment":None,"bot_states":{mode:{"status":"STOPPED","error":None} for mode in BOT_ENVIRONMENTS},
+       "connection_status":{mode:{"status":"NOT_CHECKED","last_success":None,"last_error":None} for mode in BOT_ENVIRONMENTS}}
 prices={}; market_cache={}; last_entry_candle={}; bot_task=None; bot_task_environment=None; bot_stop_event=asyncio.Event(); clients:set[WebSocket]=set()
 exchange_cache={}
 bot_control_lock=asyncio.Lock()
@@ -69,7 +70,17 @@ def bot_status_payload():
     active=state.get('bot_environment')
     return {"running":bool(active and records.get(active,{}).get('status')=='RUNNING'),
         "bot_environment":active,"bot_status":selected.get('status','STOPPED'),
-        "bot_error":selected.get('error'),"bot_states":records}
+        "bot_error":selected.get('error'),"bot_states":records,
+        "connection":state.get('connection_status',{}).get(mode,{"status":"NOT_CHECKED","last_success":None,"last_error":None}),
+        "execution_paused":bool(read_trading_setting(f'{mode.lower()}_uncertain_orders',[])) if mode in {'DEMO','LIVE'} else False}
+
+def update_connection_status(mode:str,status:str,error:str|None=None):
+    if mode not in BOT_ENVIRONMENTS:return
+    records=state.setdefault('connection_status',{})
+    previous=records.get(mode,{})
+    records[mode]={"status":status,
+        "last_success":datetime.now(timezone.utc).isoformat() if status=='CONNECTED' else previous.get('last_success'),
+        "last_error":error if status in {'RECOVERING','ERROR'} else None}
 
 def read_trading_setting(key,default):
     try:return storage.get_setting(key,default)
@@ -99,8 +110,10 @@ async def exchange_snapshot(mode:str,force:bool=False)->dict:
         balance,positions,orders,open_orders=await asyncio.gather(
             client.account_balance(),client.positions(),client.order_history(limit=500),open_orders_call)
     except BingXAPIError as exc:
+        update_connection_status(mode,'RECOVERING',str(exc))
         raise HTTPException(502,str(exc))
     except Exception:
+        update_connection_status(mode,'RECOVERING',f'{mode} account data is temporarily unavailable')
         raise HTTPException(502,f'{mode} account data is temporarily unavailable')
     rows=balance if isinstance(balance,list) else balance.get('balances',[]) if isinstance(balance,dict) else []
     asset='VST' if mode=='DEMO' else 'USDT'
@@ -169,6 +182,7 @@ async def exchange_snapshot(mode:str,force:bool=False)->dict:
             'positions':active_positions,'trades':fills if fills else orders,'orders':orders,'open_orders':open_orders,'equity_history':equity_history,
             'trade_history_source':'fills' if fills else 'orders'}
     exchange_cache[mode]={'at':datetime.now(timezone.utc),'data':result}
+    update_connection_status(mode,'CONNECTED')
     return result
 
 SESSION_COOKIE="quantpilot_session"
@@ -201,6 +215,7 @@ def has_session(token: str | None) -> bool:
 async def snapshot():
     if state['mode'] in {'DEMO','LIVE'}:
         account=await exchange_snapshot(state['mode'])
+        await reconcile_uncertain_orders(state['mode'],environment_client(state['mode']),account)
         market={}
         for symbol,frame in market_cache.items():
             if frame is not None and not frame.empty:
@@ -235,6 +250,48 @@ def halt_automated_trading(message:str,mode:str|None=None):
     state['errors']=state['errors'][-40:]
     set_bot_status(selected,'ERROR',message)
     bot_stop_event.set()
+
+def uncertain_orders(mode:str)->list[dict]:
+    saved=read_trading_setting(f'{mode.lower()}_uncertain_orders',[])
+    return [item for item in saved if isinstance(item,dict)] if isinstance(saved,list) else []
+
+def register_uncertain_order(mode:str,symbol:str,side:str,client_order_id:str):
+    pending=uncertain_orders(mode)
+    if not any(item.get('client_order_id')==client_order_id for item in pending):
+        pending.append({'symbol':symbol,'side':side,'client_order_id':client_order_id,
+                        'created_at':datetime.now(timezone.utc).isoformat()})
+        write_trading_setting(f'{mode.lower()}_uncertain_orders',pending[-100:])
+    update_connection_status(mode,'RECOVERING','Order outcome needs reconciliation before more entries are allowed.')
+
+def clear_uncertain_order(mode:str,client_order_id:str):
+    pending=[item for item in uncertain_orders(mode) if item.get('client_order_id')!=client_order_id]
+    write_trading_setting(f'{mode.lower()}_uncertain_orders',pending)
+
+async def reconcile_uncertain_orders(mode:str,client,account:dict)->bool:
+    """Resolve every ambiguous order by client ID before allowing new entries."""
+    pending=uncertain_orders(mode)
+    if not pending:return True
+    unresolved=[]
+    terminal={'FILLED','CANCELLED','CANCELED','FAILED','REJECTED','EXPIRED'}
+    for item in pending:
+        try:
+            detail=unwrap_exchange_order(await client.order_details(item['symbol'],client_order_id=item['client_order_id']))
+            status=str((detail or {}).get('status','')).upper()
+            # PARTIALLYFILLED / NEW / PENDING are known outcomes but still live;
+            # keep entries paused until BingX reports a terminal state.
+            if status in terminal:
+                continue
+        except Exception:
+            # 109421 or a transient lookup failure does not prove that the
+            # original order was absent. Keep the persistent claim and pause.
+            pass
+        unresolved.append(item)
+    write_trading_setting(f'{mode.lower()}_uncertain_orders',unresolved)
+    if unresolved:
+        update_connection_status(mode,'CONNECTED','Order outcome is still being reconciled; new entries are paused.')
+        return False
+    update_connection_status(mode,'CONNECTED')
+    return True
 
 def unwrap_exchange_order(value):
     current=value
@@ -320,8 +377,10 @@ async def _execute_strategy_order(symbol:str,signal:dict,mode:str,candle_key:str
         if not isinstance(test_result,dict):raise BingXAPIError(f'{mode} order parameter test was not confirmed')
         if require_running and not (state['running'] and state.get('bot_environment')==mode and state['mode']==mode):return False
         result=await client.place_market_order(symbol,'BUY' if side=='LONG' else 'SELL',side,quantity,stop,target,
-            risk['leverage'],client_order_id=client_order_id,reference_price=current)
+            risk['leverage'],client_order_id=client_order_id,reference_price=current,
+            before_submit=lambda:register_uncertain_order(mode,symbol,side,client_order_id))
         confirmed,verified=await confirm_external_order(mode,client,symbol,side,result,client_order_id)
+        clear_uncertain_order(mode,client_order_id)
         order_id=confirmed.get('orderId') or confirmed.get('orderID') or client_order_id
         position=next((p for p in verified['positions'] if p.get('symbol')==symbol and p.get('side')==side),None)
         managed=read_trading_setting(f'{mode.lower()}_bot_positions',{})
@@ -331,7 +390,8 @@ async def _execute_strategy_order(symbol:str,signal:dict,mode:str,candle_key:str
         write_trading_setting(f'{mode.lower()}_bot_positions',managed)
         return True
     except Exception as exc:
-        halt_automated_trading(f'{mode} order confirmation uncertain for {symbol}; automation stopped. Reconcile the BingX account before restarting.')
+        if any(item.get('client_order_id')==client_order_id for item in uncertain_orders(mode)):
+            update_connection_status(mode,'RECOVERING',f'{mode} order outcome for {symbol} is uncertain; reconciliation is required before new entries.')
         raise exc
 
 async def execute_strategy_order(symbol:str,signal:dict,mode:str,candle_key:str|None=None,account_snapshot:dict|None=None,require_running:bool=False)->bool:
@@ -397,13 +457,19 @@ async def cycle(active_mode:str|None=None,allow_trading:bool=True):
     base_url=market_base(active_mode)
     ext_mode=active_mode if active_mode in {'DEMO','LIVE'} else None
     ext_account=None
+    execution_ready=True
     bot_active=allow_trading and state['running'] and state.get('bot_environment')==active_mode and state['mode']==active_mode
     if bot_active and ext_mode:
-        try: ext_account=await exchange_snapshot(ext_mode,force=True)
+        try:
+            ext_account=await exchange_snapshot(ext_mode,force=True)
+            execution_ready=await reconcile_uncertain_orders(ext_mode,environment_client(ext_mode),ext_account)
         except Exception as exc:
-            halt_automated_trading(f'{ext_mode} account sync failed; automation stopped before opening more positions.',ext_mode)
+            execution_ready=False
+            update_connection_status(ext_mode,'RECOVERING',f'{ext_mode} account sync failed; new entries are paused while the connection recovers.')
             if isinstance(exc,(HTTPException,BingXAPIError)):
-                state['errors'].append(exc.detail if isinstance(exc,HTTPException) else str(exc))
+                detail=exc.detail if isinstance(exc,HTTPException) else str(exc)
+                state['errors'].append(f'{ext_mode} connection recovering: {detail}')
+                state['errors']=state['errors'][-40:]
     for symbol in SYMBOLS:
         if allow_trading and not state['running']:break
         try:
@@ -415,7 +481,7 @@ async def cycle(active_mode:str|None=None,allow_trading:bool=True):
                 await monitor_automated_position(ext_mode,symbol,float(signal['price']),ext_account)
             if active_mode=='PAPER' and len(df_5m)>=2:
                 closed=df_5m.iloc[-2]; broker.mark(symbol,float(closed.high),float(closed.low),float(closed.close))
-            if allow_trading and state['running'] and state.get('bot_environment')==active_mode and state['mode']==active_mode and signal.get('signal') in ('LONG','SHORT'):
+            if allow_trading and execution_ready and state['running'] and state.get('bot_environment')==active_mode and state['mode']==active_mode and signal.get('signal') in ('LONG','SHORT'):
                 entry_key=f"{active_mode}:{symbol}"
                 candle_key=signal.get('candle_time')
                 if candle_key and last_entry_candle.get(entry_key)!=candle_key:
@@ -430,9 +496,14 @@ async def cycle(active_mode:str|None=None,allow_trading:bool=True):
         except Exception as exc:
             detail=exc.detail if isinstance(exc,HTTPException) else str(exc) if isinstance(exc,BingXAPIError) else f"Unexpected {type(exc).__name__}; details suppressed."
             state['errors'].append(f"{symbol}: {detail}"); state['errors']=state['errors'][-40:]
+            if ext_mode and uncertain_orders(ext_mode):execution_ready=False
     state['last_cycle']=datetime.now(timezone.utc).isoformat()
     if active_mode=='PAPER': storage.save_equity(broker.balance,broker.equity(prices),broker.unrealized(prices))
-    await broadcast()
+    try:await broadcast()
+    except HTTPException:
+        # Snapshot failures are reflected in connection_status and must not
+        # unwind the runner or turn a temporary outage into a bot stop.
+        pass
 
 async def runner(mode:str):
     while state['running'] and state.get('bot_environment')==mode and state['mode']==mode:
@@ -669,7 +740,7 @@ async def environment_status():
     return {'active':state['mode'],'paper_available':True,'demo_configured':vst.configured,
             'live_configured':live.configured,'live_enabled':settings.enable_live_trading,
             'live_warning':'Real funds are at risk in Live Trading.','bot_states':_normalise_bot_states(state.get('bot_states')),
-            'bot_environment':state.get('bot_environment')}
+            'bot_environment':state.get('bot_environment'),'connection':state.get('connection_status',{}).get(state['mode'])}
 
 @app.post('/api/environment/switch')
 async def switch_environment(body:EnvironmentSwitch):
@@ -831,18 +902,26 @@ async def vst_status():
             "vst_api_base":vst.base_url,"live_api_base":live.base_url,
             "live_credentials_configured":live.configured,"live_enabled":settings.enable_live_trading,
             "live_trading_enabled":state['mode']=='LIVE',
-            "live_trading_supported":True,"paper_trading_enabled":True}
+            "live_trading_supported":True,"paper_trading_enabled":True,
+            "connection":state.get('connection_status',{}).get(state['mode']),
+            "vst_connection":state.get('connection_status',{}).get('DEMO'),
+            "execution_paused":bool(uncertain_orders('DEMO'))}
 @app.post('/api/vst/test')
 async def vst_test():
     if state['mode']!='DEMO': raise HTTPException(409,'Select Demo Trading before testing the demo account')
-    try: return {"ok":True,"environment":"VST TESTNET","balance":await vst.account_balance()}
-    except BingXAPIError as e: raise HTTPException(502,str(e))
+    try:
+        balance=await vst.account_balance();update_connection_status('DEMO','CONNECTED')
+        return {"ok":True,"environment":"VST TESTNET","balance":balance}
+    except BingXAPIError as e:
+        update_connection_status('DEMO','RECOVERING',str(e));raise HTTPException(502,str(e))
     except Exception: raise HTTPException(502,"BingX VST connection failed")
 @app.get('/api/vst/positions')
 async def vst_positions():
     if state['mode']!='DEMO': raise HTTPException(409,'Select Demo Trading before reading demo positions')
-    try: return await vst.positions()
-    except BingXAPIError as e: raise HTTPException(502,str(e))
+    try:
+        positions=await vst.positions();update_connection_status('DEMO','CONNECTED');return positions
+    except BingXAPIError as e:
+        update_connection_status('DEMO','RECOVERING',str(e));raise HTTPException(502,str(e))
     except Exception: raise HTTPException(502,"BingX VST positions are unavailable")
 @app.get('/api/vst/market')
 async def vst_market(symbol:str|None=None):
@@ -871,12 +950,16 @@ async def _vst_order_locked(body:VSTOrder):
         raise HTTPException(400,f'SHORT requires stop-loss > current price ({current:g}) > take-profit')
     try:
         account=await exchange_snapshot('DEMO',force=True)
+        if not await reconcile_uncertain_orders('DEMO',vst,account):
+            raise HTTPException(409,'A previous VST order is still being reconciled; new orders are paused')
         external_risk_guard('DEMO',account,current,body)
         client_order_id=body.client_order_id or f"qpd{hashlib.sha256(f'{body.symbol}:{body.side}:{datetime.now(timezone.utc).timestamp()}'.encode()).hexdigest()[:28]}"
         await vst.test_market_order(body.symbol,'BUY' if body.side=='LONG' else 'SELL',body.side,body.quantity,body.stop_loss,body.take_profit,client_order_id,reference_price=current)
         if not storage.reserve_exchange_order('DEMO',client_order_id):raise HTTPException(409,'This Demo order identifier was already submitted or is awaiting reconciliation')
-        result=await vst.place_market_order(body.symbol,'BUY' if body.side=='LONG' else 'SELL',body.side,body.quantity,body.stop_loss,body.take_profit,risk['leverage'],client_order_id=client_order_id,reference_price=current)
+        result=await vst.place_market_order(body.symbol,'BUY' if body.side=='LONG' else 'SELL',body.side,body.quantity,body.stop_loss,body.take_profit,risk['leverage'],client_order_id=client_order_id,reference_price=current,
+            before_submit=lambda:register_uncertain_order('DEMO',body.symbol,body.side,client_order_id))
         confirmed,_=await confirm_external_order('DEMO',vst,body.symbol,body.side,result,client_order_id)
+        clear_uncertain_order('DEMO',client_order_id)
         exchange_cache.pop('DEMO',None)
         return {"accepted":True,"confirmed":True,"environment":"VST TESTNET","result":confirmed}
     except HTTPException: raise
@@ -909,6 +992,8 @@ async def _live_order_locked(body:LiveOrder):
     if body.side=='SHORT' and not body.stop_loss>current>body.take_profit: raise HTTPException(400,f'SHORT requires stop-loss > current price ({current:g}) > take-profit')
     try:
         account=await exchange_snapshot('LIVE',force=True)
+        if not await reconcile_uncertain_orders('LIVE',live,account):
+            raise HTTPException(409,'A previous Live order is still being reconciled; new orders are paused')
         external_risk_guard('LIVE',account,current,body)
         client_order_id=body.client_order_id or f"qpm{hashlib.sha256(f'{body.symbol}:{body.side}:{datetime.now(timezone.utc).timestamp()}'.encode()).hexdigest()[:28]}"
         pending=read_trading_setting('live_pending_client_orders',[])
@@ -918,8 +1003,10 @@ async def _live_order_locked(body:LiveOrder):
         await live.test_market_order(body.symbol,'BUY' if body.side=='LONG' else 'SELL',body.side,body.quantity,body.stop_loss,body.take_profit,client_order_id,reference_price=current)
         if not storage.reserve_exchange_order('LIVE',client_order_id):raise HTTPException(409,'This Live order identifier was already submitted or is awaiting reconciliation')
         pending.append(client_order_id);write_trading_setting('live_pending_client_orders',pending[-100:])
-        result=await live.place_market_order(body.symbol,'BUY' if body.side=='LONG' else 'SELL',body.side,body.quantity,body.stop_loss,body.take_profit,risk['leverage'],client_order_id=client_order_id,reference_price=current)
+        result=await live.place_market_order(body.symbol,'BUY' if body.side=='LONG' else 'SELL',body.side,body.quantity,body.stop_loss,body.take_profit,risk['leverage'],client_order_id=client_order_id,reference_price=current,
+            before_submit=lambda:register_uncertain_order('LIVE',body.symbol,body.side,client_order_id))
         confirmed,_=await confirm_external_order('LIVE',live,body.symbol,body.side,result,client_order_id)
+        clear_uncertain_order('LIVE',client_order_id)
         pending.remove(client_order_id);write_trading_setting('live_pending_client_orders',pending)
         exchange_cache.pop('LIVE',None)
         return {'accepted':True,'confirmed':True,'environment':'LIVE','result':confirmed}

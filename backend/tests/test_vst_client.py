@@ -52,6 +52,46 @@ def test_timeout_is_sanitized(monkeypatch):
     assert "private" not in str(error.value)
 
 
+def test_read_109500_uses_bounded_exponential_retries(monkeypatch):
+    calls=[];delays=[]
+    class FakeResponse:
+        status_code=200
+        is_error=False
+        def json(self):return {"code":109500,"msg":"Internal server error"}
+    class FakeClient:
+        async def __aenter__(self):return self
+        async def __aexit__(self,*_args):return False
+        async def request(self,*_args,**_kwargs):calls.append(1);return FakeResponse()
+    async def fake_sleep(seconds):delays.append(seconds)
+    monkeypatch.setattr("app.vst.httpx.AsyncClient",lambda **_kwargs:FakeClient())
+    monkeypatch.setattr("app.vst.asyncio.sleep",fake_sleep)
+    client=BingXClient("test-key","test-secret","https://open-api-vst.bingx.com","BingX VST")
+    with pytest.raises(BingXAPIError,match="109500") as error:
+        asyncio.run(client.positions())
+    assert error.value.code=="109500"
+    assert len(calls)==3
+    assert delays==[0.25,0.5]
+
+
+def test_order_write_is_never_replayed_on_109500(monkeypatch):
+    calls=[]
+    class FakeResponse:
+        status_code=200
+        is_error=False
+        def json(self):return {"code":109500,"msg":"Internal server error"}
+    class FakeClient:
+        async def __aenter__(self):return self
+        async def __aexit__(self,*_args):return False
+        async def request(self,*_args,**_kwargs):calls.append(1);return FakeResponse()
+    monkeypatch.setattr("app.vst.httpx.AsyncClient",lambda **_kwargs:FakeClient())
+    client=BingXClient("test-key","test-secret","https://open-api-vst.bingx.com","BingX VST")
+    with pytest.raises(BingXAPIError,match="109500"):
+        asyncio.run(client.request("POST","/openApi/swap/v2/trade/order",{
+            "symbol":"BTC-USDT","side":"BUY","positionSide":"BOTH","type":"MARKET","quantity":"0.001",
+            "clientOrderId":"safe-order-109500"}))
+    assert len(calls)==1
+
+
 def test_exchange_auth_failure_is_sanitized(monkeypatch):
     class FakeResponse:
         status_code = 200
@@ -489,24 +529,63 @@ def test_bingx_nested_order_response_is_unwrapped_for_fill_confirmation():
     assert order=={"orderId":123,"clientOrderId":"safe-id","status":"FILLED","executedQty":"0.5"}
 
 
-def test_strategy_order_halts_when_exchange_does_not_confirm_a_fill(monkeypatch):
+def test_strategy_order_stays_enabled_and_pauses_on_uncertain_fill(monkeypatch):
     class FakeClient:
         async def test_market_order(self, *_args, **_kwargs): return {"validated":True}
-        async def place_market_order(self, *_args, **_kwargs): return {"orderId":"entry-uncertain"}
+        async def place_market_order(self, *_args, **kwargs):
+            kwargs["before_submit"]()
+            return {"orderId":"entry-uncertain"}
         async def order_details(self, *_args, **_kwargs): return {"status":"NEW","executedQty":"0"}
     client=FakeClient()
     monkeypatch.setitem(main.state,"mode","DEMO");monkeypatch.setitem(main.state,"safety_halt",False)
+    monkeypatch.setitem(main.state,"running",True);monkeypatch.setitem(main.state,"bot_environment","DEMO")
     monkeypatch.setattr(main.settings,"enable_vst_orders",True)
     monkeypatch.setattr(main,"environment_client",lambda _mode:client)
     monkeypatch.setattr(main,"fetch_klines",lambda *_args,**_kwargs:asyncio.sleep(0,result=__import__("pandas").DataFrame([{"close":100.0}])))
     monkeypatch.setattr(main,"exchange_snapshot",lambda *_args,**_kwargs:asyncio.sleep(0,result={"equity":1000,"available_margin":1000,"positions":[],"orders":[],"trades":[],"open_orders":[]}))
-    monkeypatch.setattr(main.storage,"get_setting",lambda _key,default=None:default)
-    monkeypatch.setattr(main.storage,"set_setting",lambda *_args,**_kwargs:None)
+    saved={}
+    monkeypatch.setattr(main.storage,"get_setting",lambda key,default=None:saved.get(key,default))
+    monkeypatch.setattr(main.storage,"set_setting",lambda key,value:saved.__setitem__(key,value))
     monkeypatch.setattr(main.storage,"reserve_strategy_entry",lambda *_args:True)
     with pytest.raises(BingXAPIError,match="not confirmed filled"):
         asyncio.run(main.execute_strategy_order("BTC-USDT",{"signal":"LONG","atr":1,"stop_loss":99,"candle_time":"one-candle"},"DEMO"))
-    assert main.state["safety_halt"] is True
-    assert main.state["running"] is False
+    assert main.state["safety_halt"] is False
+    assert main.state["running"] is True
+    assert main.uncertain_orders("DEMO")[0]["client_order_id"].startswith("qpd")
+
+
+def test_transient_account_failure_keeps_bot_running_and_blocks_entries(monkeypatch):
+    monkeypatch.setitem(main.state,"mode","DEMO")
+    monkeypatch.setitem(main.state,"running",True)
+    monkeypatch.setitem(main.state,"bot_environment","DEMO")
+    monkeypatch.setitem(main.state,"safety_halt",False)
+    async def fail_snapshot(*_args,**_kwargs):raise HTTPException(502,"BingX VST request failed (code 109500)")
+    monkeypatch.setattr(main,"exchange_snapshot",fail_snapshot)
+    monkeypatch.setattr(main,"fetch_klines",lambda *_args,**_kwargs:asyncio.sleep(0,result=__import__("pandas").DataFrame([{"close":100.0}])))
+    monkeypatch.setattr(main,"analyze_smc",lambda *_args,**_kwargs:{"signal":"LONG","price":100,"atr":1,"candle_time":"same-candle"})
+    monkeypatch.setattr(main,"broadcast",lambda:asyncio.sleep(0))
+    async def run_cycle():
+        await main.cycle("DEMO")
+    asyncio.run(run_cycle())
+    assert main.state["running"] is True
+    assert main.state["safety_halt"] is False
+    assert main.state["connection_status"]["DEMO"]["status"]=="RECOVERING"
+
+
+def test_uncertain_order_reconciliation_only_unpauses_after_terminal_status(monkeypatch):
+    saved={"demo_uncertain_orders":[{"symbol":"BTC-USDT","side":"LONG","client_order_id":"qpd-ambiguous"}]}
+    monkeypatch.setattr(main.storage,"get_setting",lambda key,default=None:saved.get(key,default))
+    monkeypatch.setattr(main.storage,"set_setting",lambda key,value:saved.__setitem__(key,value))
+    class FakeClient:
+        status="NEW"
+        async def order_details(self,*_args,**_kwargs):return {"status":self.status,"executedQty":"0"}
+    client=FakeClient()
+    account={"positions":[],"open_orders":[]}
+    assert asyncio.run(main.reconcile_uncertain_orders("DEMO",client,account)) is False
+    assert len(main.uncertain_orders("DEMO"))==1
+    client.status="FILLED"
+    assert asyncio.run(main.reconcile_uncertain_orders("DEMO",client,account)) is True
+    assert main.uncertain_orders("DEMO")==[]
 
 
 def test_strategy_order_does_not_retry_same_candle(monkeypatch):

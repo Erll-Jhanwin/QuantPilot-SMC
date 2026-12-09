@@ -26,6 +26,7 @@ function App() {
     useEffect(() => {
         if (authStatus !== 'authenticated') return;
         load(); let socket; let retryTimer; let fallbackTimer; let stopped = false;
+        const connectionTimer = setInterval(async () => { try { const v = await req('/api/vst/status'); setVst(prev => ({ ...v, lastTest: prev.lastTest })); setData(prev => ({ ...prev, connection: v.connection, execution_paused: v.execution_paused })) } catch { /* Keep the last connection state if the status endpoint is unavailable. */ } }, 10000);
         const connect = () => {
             if (stopped) return;
             socket = new WebSocket(`${WS_API}/ws`);
@@ -35,7 +36,7 @@ function App() {
             socket.onerror = () => socket.close();
         };
         connect();
-        return () => { stopped = true; clearTimeout(retryTimer); clearInterval(fallbackTimer); socket?.close() };
+        return () => { stopped = true; clearTimeout(retryTimer); clearInterval(fallbackTimer); clearInterval(connectionTimer); socket?.close() };
     }, [authStatus]);
     const selectedDetail = { signal: data.signals?.[selectedMarket], candles: market[selectedMarket], updated_at: data.last_cycle };
     const totalPnl = Number(data.equity || 0) - 100; const realized = history.reduce((s, t) => s + Number(t.net_pnl || 0), 0); const wins = history.filter(t => Number(t.net_pnl) > 0).length; const winRate = history.length ? wins / history.length * 100 : 0;
@@ -70,12 +71,14 @@ function BotRuntimeBar({ data, busy, action }) {
     const selectedState = states[mode]?.status || (data.running && data.bot_environment === mode ? 'RUNNING' : 'STOPPED');
     const running = selectedState === 'RUNNING' && data.bot_environment === mode;
     const needsStop = selectedState === 'ERROR';
+    const connection = data.connection || {};
     return <section className="bot-runtime-bar" aria-label="Automated trading controls">
         <div className="bot-runtime-main"><div className="bot-runtime-copy"><span className={`bot-state-dot ${selectedState.toLowerCase()}`} aria-hidden="true" /><div><b>{ENV_LABELS[mode]} bot</b><span className={`bot-state-label ${selectedState.toLowerCase()}`} role="status" aria-live="polite">{selectedState === 'RUNNING' ? 'Running' : selectedState === 'ERROR' ? 'Error · stopped safely' : 'Stopped'}</span></div></div>
             <div className="bot-runtime-actions">{running || needsStop ? <button className="btn btn-stop" disabled={busy} onClick={() => action('/api/bot/stop')}><Square size={15} /> Stop Bot</button> : <button className="btn btn-primary" disabled={busy || data.running} onClick={() => action('/api/bot/start')}><Play size={15} /> Start {ENV_LABELS[mode]} bot</button>}</div>
         </div>
         <div className="bot-environment-states" aria-label="Bot status by environment">{['PAPER', 'DEMO', 'LIVE'].map(environment => { const status = states[environment]?.status || 'STOPPED'; return <div key={environment} className={`bot-env-state ${environment === mode ? 'selected' : ''}`}><span className={`bot-state-dot ${status.toLowerCase()}`} aria-hidden="true" /><span>{ENV_LABELS[environment]}</span><b>{status === 'RUNNING' ? 'Running' : status === 'ERROR' ? 'Error' : 'Stopped'}</b></div> })}</div>
         {selectedState === 'ERROR' && states[mode]?.error && <p className="bot-runtime-error" role="alert">{states[mode].error}</p>}
+        {mode !== 'PAPER' && <p className={`bot-runtime-connection ${connection.status === 'RECOVERING' || data.execution_paused ? 'recovering' : ''}`} role="status" aria-live="polite">BingX {connection.status === 'CONNECTED' ? 'connected' : connection.status === 'RECOVERING' ? 'reconnecting · new entries paused' : 'connection not checked'}{data.execution_paused ? ' · reconciling an uncertain order' : ''}{connection.last_success ? ` · last success ${new Date(connection.last_success).toLocaleTimeString()}` : ''}</p>}
         <p className="bot-runtime-note">The server keeps this bot running across page refreshes and navigation. Changing environments is locked until the active bot is stopped.</p>
     </section>;
 }
@@ -132,7 +135,7 @@ function EnvironmentTradingPanel({ mode, symbols, prices, balance, equity, avail
         <div className="metric-grid"><Metric label="Account balance" value={paper ? usd(balance) : `${fmt(balance, 2)} ${asset}`} note={paper ? 'Paper account ledger' : 'Selected exchange account'} /><Metric label="Account equity" value={paper ? usd(equity) : `${fmt(equity, 2)} ${asset}`} note="Balance plus unrealized P&L" /><Metric label={paper ? 'Available to trade' : 'Available margin'} value={paper ? usd(balance) : `${fmt(availableMargin, 2)} ${asset}`} note={paper ? 'Simulated funds' : 'Reported by BingX'} /><Metric label="Open positions" value={`${positions.length} / 5`} note={`${tradesToday || 0} of ${maxTrades || 10} trades today`} /></div>
         <div className="environment-layout">
             <div className="panel environment-data-panel"><div className="vst-card-head"><div><h2>{paper ? 'Paper account' : `${label} connection`}</h2><p>{paper ? 'Automated orders use the local simulation only.' : 'Credentials remain on the backend; the browser receives account data only.'}</p></div><span className={`connection ${configured ? 'configured' : 'not-configured'}`}>{paper ? 'SIMULATION' : configured ? 'CONFIGURED' : 'NOT CONFIGURED'}</span></div>
-                <div className="vst-details"><div><span>Selected environment</span><b>{label}</b></div><div><span>Balance asset</span><b>{paper ? 'USD simulation' : asset}</b></div><div><span>Market price · {form.symbol}</span><b>{prices[form.symbol] ? usd(prices[form.symbol]) : 'Waiting for market scan'}</b></div><div><span>Automated order gate</span><b>{paper ? 'Paper simulation enabled' : ordersEnabled ? 'Enabled with safety checks' : 'Disabled by backend setting'}</b></div></div>
+                <div className="vst-details"><div><span>Selected environment</span><b>{label}</b></div>{!paper && <><div><span>API connection</span><b>{vst.connection?.status === 'CONNECTED' ? 'Connected' : vst.connection?.status === 'RECOVERING' ? 'Recovering · new entries paused' : 'Not checked'}</b></div>{vst.execution_paused && <div><span>Order safety</span><b>Reconciling uncertain order · new entries paused</b></div>}</>}<div><span>Balance asset</span><b>{paper ? 'USD simulation' : asset}</b></div><div><span>Market price · {form.symbol}</span><b>{prices[form.symbol] ? usd(prices[form.symbol]) : 'Waiting for market scan'}</b></div><div><span>Automated order gate</span><b>{paper ? 'Paper simulation enabled' : ordersEnabled ? 'Enabled with safety checks' : 'Disabled by backend setting'}</b></div></div>
                 {!paper && <button className="btn btn-primary" disabled={busy || !configured} onClick={testConnection}><Zap size={15} /> Test connection and refresh account</button>}
                 {paper && <div className="paper-mode-note"><ShieldCheck size={16} /><span>Paper trades never submit requests to BingX.</span></div>}
             </div>

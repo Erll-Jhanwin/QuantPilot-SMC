@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import asyncio
+import copy
 import re
 import time
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_UP
@@ -23,6 +24,10 @@ MAX_RECV_WINDOW_MS = 5000
 SERVER_TIME_PATH = "/openApi/swap/v2/server/time"
 SERVER_TIME_CACHE_SECONDS = 60.0
 MAX_HISTORY_RANGE_MS = 7 * 24 * 60 * 60 * 1000
+ORDER_HISTORY_CACHE_SECONDS = 30.0
+ORDER_HISTORY_MAX_STALE_SECONDS = 300.0
+ORDER_HISTORY_BREAKER_FAILURES = 3
+ORDER_HISTORY_BREAKER_SECONDS = 60.0
 
 
 class BingXAPIError(RuntimeError):
@@ -47,6 +52,29 @@ class BingXClient:
         self._server_time_offset_ms = 0
         self._server_time_synced_at = 0.0
         self._server_time_lock = asyncio.Lock()
+        self._order_history_cache: dict[tuple, tuple[float, list]] = {}
+        self._order_history_lock = asyncio.Lock()
+        self._order_history_failures = 0
+        self._order_history_open_until = 0.0
+        self._order_history_last_success: float | None = None
+        self._order_history_last_error: str | None = None
+        self._order_history_state = "NOT_CHECKED"
+
+    @property
+    def order_history_status(self) -> dict:
+        """Operational status without exposing request data or credentials."""
+        now = time.monotonic()
+        cache = next(iter(self._order_history_cache.values()), None)
+        age = max(0.0, now - cache[0]) if cache else None
+        return {
+            "status": self._order_history_state,
+            "last_success": self._order_history_last_success,
+            "last_error": self._order_history_last_error,
+            "cache_age_seconds": round(age, 1) if age is not None else None,
+            "verified": bool(cache and age is not None and age <= ORDER_HISTORY_CACHE_SECONDS),
+            "circuit_open": self._order_history_open_until > now,
+            "retry_in_seconds": max(0, round(self._order_history_open_until - now, 1)),
+        }
 
     @property
     def configured(self) -> bool:
@@ -449,7 +477,56 @@ class BingXClient:
             if end_ms - start_ms > MAX_HISTORY_RANGE_MS:
                 raise BingXAPIError(f"{self.environment} order history range cannot exceed seven days")
             params.update({"startTime": start_ms, "endTime": end_ms})
-        return await self.request("GET", "/openApi/swap/v2/trade/allOrders", params)
+        # Coalesce callers and cap allOrders traffic well below BingX's 5/s UID
+        # limit. Cached data is never represented as a successful fresh sync.
+        key = (symbol, page_limit, params.get("startTime"), params.get("endTime"))
+        now = time.monotonic()
+        cached = self._order_history_cache.get(key)
+        if cached and now - cached[0] <= ORDER_HISTORY_CACHE_SECONDS:
+            self._order_history_state = "SYNCED"
+            return copy.deepcopy(cached[1])
+        if self._order_history_open_until > now:
+            if cached and now - cached[0] <= ORDER_HISTORY_MAX_STALE_SECONDS:
+                self._order_history_state = "RECOVERING"
+                return copy.deepcopy(cached[1])
+            self._order_history_state = "UNAVAILABLE"
+            raise BingXAPIError(f"{self.environment} order history circuit is open; retry in {max(1, int(self._order_history_open_until-now))} seconds") from None
+        async with self._order_history_lock:
+            now = time.monotonic()
+            cached = self._order_history_cache.get(key)
+            if cached and now - cached[0] <= ORDER_HISTORY_CACHE_SECONDS:
+                self._order_history_state = "SYNCED"
+                return copy.deepcopy(cached[1])
+            if self._order_history_open_until > now:
+                if cached and now - cached[0] <= ORDER_HISTORY_MAX_STALE_SECONDS:
+                    self._order_history_state = "RECOVERING"
+                    return copy.deepcopy(cached[1])
+                self._order_history_state = "UNAVAILABLE"
+                raise BingXAPIError(f"{self.environment} order history circuit is open; retry in {max(1, int(self._order_history_open_until-now))} seconds") from None
+            self._order_history_state = "SYNCING"
+            try:
+                result = await self.request("GET", "/openApi/swap/v2/trade/allOrders", params)
+            except BingXAPIError as exc:
+                transient = str(exc.code) in RETRYABLE_EXCHANGE_CODES or any(
+                    term in str(exc).lower() for term in ("timed out", "network request failed", "temporarily unavailable")
+                )
+                self._order_history_last_error = self._safe_exchange_message(exc)
+                if transient:
+                    self._order_history_failures += 1
+                    if self._order_history_failures >= ORDER_HISTORY_BREAKER_FAILURES:
+                        self._order_history_open_until = time.monotonic() + ORDER_HISTORY_BREAKER_SECONDS
+                self._order_history_state = "RECOVERING" if transient else "ERROR"
+                cached = self._order_history_cache.get(key)
+                if transient and cached and time.monotonic() - cached[0] <= ORDER_HISTORY_MAX_STALE_SECONDS:
+                    return copy.deepcopy(cached[1])
+                raise
+            self._order_history_cache = {key: (time.monotonic(), copy.deepcopy(result))}
+            self._order_history_failures = 0
+            self._order_history_open_until = 0.0
+            self._order_history_last_success = time.time()
+            self._order_history_last_error = None
+            self._order_history_state = "SYNCED"
+            return result
 
     async def order_details(self, symbol: str, order_id: str | int | None = None, client_order_id: str | None = None):
         params = {"symbol": symbol}

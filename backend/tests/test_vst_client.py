@@ -118,6 +118,99 @@ def test_read_109500_uses_bounded_exponential_retries(monkeypatch):
     assert delays==[0.25,0.5]
 
 
+def test_all_orders_cache_coalesces_repeated_reads_and_reports_verified_sync(monkeypatch):
+    calls=[]
+    class FakeResponse:
+        status_code=200
+        is_error=False
+        def json(self):return {"code":0,"data":[{"orderId":"cached-1"}]}
+    class FakeClient:
+        async def __aenter__(self):return self
+        async def __aexit__(self,*_args):return False
+        async def request(self,*_args,**_kwargs):calls.append(1);return FakeResponse()
+    monkeypatch.setattr("app.vst.httpx.AsyncClient",lambda **_kwargs:FakeClient())
+    client=BingXClient("test-key","test-secret","https://open-api-vst.bingx.com","BingX VST")
+    async def read_twice():
+        first,second=await asyncio.gather(client.order_history(),client.order_history())
+        return first,second
+    first,second=asyncio.run(read_twice())
+    assert first==second==[{"orderId":"cached-1"}]
+    assert len(calls)==1
+    assert client.order_history_status["status"]=="SYNCED"
+    assert client.order_history_status["verified"] is True
+
+
+def test_all_orders_opens_circuit_after_bounded_transient_failures(monkeypatch):
+    calls=[]
+    class FakeResponse:
+        status_code=200
+        is_error=False
+        def json(self):return {"code":109500,"msg":"Internal server error"}
+    class FakeClient:
+        async def __aenter__(self):return self
+        async def __aexit__(self,*_args):return False
+        async def request(self,*_args,**_kwargs):calls.append(1);return FakeResponse()
+    async def no_wait(_seconds):pass
+    monkeypatch.setattr("app.vst.httpx.AsyncClient",lambda **_kwargs:FakeClient())
+    monkeypatch.setattr("app.vst.asyncio.sleep",no_wait)
+    client=BingXClient("test-key","test-secret","https://open-api-vst.bingx.com","BingX VST")
+    async def fail_three_times():
+        for _ in range(3):
+            with pytest.raises(BingXAPIError,match="109500"):
+                await client.order_history()
+        with pytest.raises(BingXAPIError,match="circuit is open"):
+            await client.order_history()
+    asyncio.run(fail_three_times())
+    assert len(calls)==9
+    assert client.order_history_status["circuit_open"] is True
+    assert client.order_history_status["verified"] is False
+
+
+def test_stale_order_history_is_visible_but_unverified_and_pauses_new_entries(monkeypatch):
+    now=[100.0]
+    monkeypatch.setattr("app.vst.time.monotonic",lambda:now[0])
+    client=BingXClient("test-key","test-secret","https://open-api-vst.bingx.com","BingX VST")
+    client._order_history_cache[(None,500,None,None)]=(100.0,[{"orderId":"old"}])
+    client._order_history_state="RECOVERING"
+    now[0]=131.0
+    status=client.order_history_status
+    assert status["verified"] is False
+    monkeypatch.setattr(main,"environment_client",lambda _mode:client)
+    monkeypatch.setitem(main.state,"mode","DEMO")
+    monkeypatch.setattr(main.storage,"get_setting",lambda _key,default=None:default)
+    assert main.bot_status_payload()["execution_paused"] is True
+
+
+def test_order_history_outage_keeps_valid_account_snapshot_available(monkeypatch):
+    class FakeClient:
+        order_history_status={"status":"UNAVAILABLE","verified":False,"last_error":"BingX returned 109500"}
+        def _safe_exchange_message(self,error):return "BingX returned 109500"
+        async def account_balance(self):return [{"asset":"VST","balance":"1000","equity":"1000","availableMargin":"900"}]
+        async def positions(self):return []
+        async def order_history(self,**_kwargs):raise BingXAPIError("BingX returned 109500",109500)
+        async def open_orders(self):return []
+        async def fill_history(self,*_args):raise BingXAPIError("BingX returned 109500",109500)
+    client=FakeClient()
+    monkeypatch.setattr(main,"environment_client",lambda _mode:client)
+    monkeypatch.setattr(main.storage,"get_setting",lambda _key,default=None:default)
+    monkeypatch.setattr(main.storage,"set_setting",lambda *_args,**_kwargs:None)
+    main.exchange_cache.pop("DEMO",None)
+    account=asyncio.run(main.exchange_snapshot("DEMO",force=True))
+    assert account["balance"]==1000
+    assert account["positions"]==[]
+    assert account["history_verified"] is False
+    assert account["order_history"]["status"]=="UNAVAILABLE"
+    assert main.state["connection_status"]["DEMO"]["status"]=="RECOVERING"
+
+
+def test_manual_risk_guard_fails_closed_when_order_history_is_unverified():
+    body=main.VSTOrder(symbol="BTC-USDT",side="LONG",quantity=0.001,stop_loss=99,take_profit=103,confirm_demo_order=True)
+    account={"history_verified":False,"equity":1000,"available_margin":1000,"positions":[],"orders":[]}
+    with pytest.raises(HTTPException,match="order history is not verified") as error:
+        main.external_risk_guard("DEMO",account,100,body)
+    assert error.value.status_code==503
+
+
 def test_timestamp_failure_resynchronizes_and_rebuilds_read_signature(monkeypatch):
     requests=[];sync_calls=[];ticks=iter([1_800_000_000_000_000_000,1_800_000_001_000_000_000])
     class FakeResponse:

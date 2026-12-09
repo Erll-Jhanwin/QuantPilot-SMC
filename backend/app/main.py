@@ -17,7 +17,8 @@ from .vst import vst, live, BingXAPIError
 BOT_ENVIRONMENTS=('PAPER','DEMO','LIVE')
 state={"running":False,"last_cycle":None,"errors":[],"signals":{},"mode":"PAPER",
        "bot_environment":None,"bot_states":{mode:{"status":"STOPPED","error":None} for mode in BOT_ENVIRONMENTS},
-       "connection_status":{mode:{"status":"NOT_CHECKED","last_success":None,"last_error":None} for mode in BOT_ENVIRONMENTS}}
+       "connection_status":{mode:{"status":"NOT_CHECKED","last_success":None,"last_error":None} for mode in BOT_ENVIRONMENTS},
+       "risk_data_status":{mode:{"status":"NOT_REQUIRED" if mode=='PAPER' else "NOT_CHECKED","verified":mode=='PAPER',"last_success":None,"last_error":None} for mode in BOT_ENVIRONMENTS}}
 prices={}; market_cache={}; last_entry_candle={}; bot_task=None; bot_task_environment=None; bot_stop_event=asyncio.Event(); clients:set[WebSocket]=set()
 exchange_cache={}
 bot_control_lock=asyncio.Lock()
@@ -73,7 +74,17 @@ def bot_status_payload():
         "bot_error":selected.get('error'),"bot_states":records,
         "connection":state.get('connection_status',{}).get(mode,{"status":"NOT_CHECKED","last_success":None,"last_error":None}),
         "order_history":getattr(environment_client(mode),'order_history_status',None) if mode in {'DEMO','LIVE'} else {"status":"NOT_REQUIRED","verified":True},
-        "execution_paused":(bool(read_trading_setting(f'{mode.lower()}_uncertain_orders',[])) or not getattr(environment_client(mode),'order_history_status',{}).get('verified',False)) if mode in {'DEMO','LIVE'} else False}
+        "risk_data":state.get('risk_data_status',{}).get(mode,{"status":"NOT_CHECKED","verified":False}),
+        "execution_paused":(bool(read_trading_setting(f'{mode.lower()}_uncertain_orders',[])) or not state.get('risk_data_status',{}).get(mode,{}).get('verified',False)) if mode in {'DEMO','LIVE'} else False}
+
+def update_risk_data_status(mode:str,verified:bool,error:str|None=None):
+    if mode not in {'DEMO','LIVE'}:return
+    records=state.setdefault('risk_data_status',{})
+    previous=records.get(mode,{})
+    records[mode]={"status":"VERIFIED" if verified else "RECOVERING",
+        "verified":bool(verified),
+        "last_success":datetime.now(timezone.utc).isoformat() if verified else previous.get('last_success'),
+        "last_error":None if verified else (error or 'Essential account risk data is not verified.')}
 
 def update_connection_status(mode:str,status:str,error:str|None=None):
     if mode not in BOT_ENVIRONMENTS:return
@@ -121,34 +132,63 @@ async def exchange_snapshot(mode:str,force:bool=False)->dict:
     if essential_errors:
         exc=essential_errors[0]
         update_connection_status(mode,'RECOVERING',str(exc) if isinstance(exc,BingXAPIError) else f'{mode} account data is temporarily unavailable')
+        update_risk_data_status(mode,False,'Balance, positions, or outstanding orders could not be verified.')
         raise HTTPException(502,str(exc) if isinstance(exc,BingXAPIError) else f'{mode} account data is temporarily unavailable')
     history_error=orders if isinstance(orders,BaseException) else None
     if history_error:
         # Order history supports trade-count risk controls, but its outage must
         # not hide a valid balance/position/open-order snapshot or stop the bot.
         orders=[]
-    rows=balance if isinstance(balance,list) else balance.get('balances',[]) if isinstance(balance,dict) else []
+    else:
+        orders=orders if isinstance(orders,list) else orders.get('orders') if isinstance(orders,dict) else None
+        orders_valid=isinstance(orders,list)
+        if not orders_valid:orders=[]
+    rows=balance if isinstance(balance,list) else balance.get('balances') if isinstance(balance,dict) else None
+    if not isinstance(rows,list):
+        update_connection_status(mode,'RECOVERING',f'{mode} balance response was invalid')
+        update_risk_data_status(mode,False,'Balance response was not a verifiable asset list.')
+        raise HTTPException(502,f'{mode} balance response was invalid')
     asset='VST' if mode=='DEMO' else 'USDT'
     account=next((r for r in rows if isinstance(r,dict) and r.get('asset')==asset),None)
     if account is None and mode=='DEMO' and rows:
         account=next((r for r in rows if isinstance(r,dict)),None)
-    if account is None and mode=='LIVE':
-        raise HTTPException(502,'BingX live account did not return a USDT balance')
+    if account is None:
+        update_connection_status(mode,'RECOVERING',f'BingX {mode} account did not return the expected {asset} balance')
+        update_risk_data_status(mode,False,f'{asset} balance was not returned.')
+        raise HTTPException(502,f'BingX {mode} account did not return the expected {asset} balance')
     def number(value):
         try: return float(value or 0)
         except (TypeError,ValueError): return 0.0
-    if not isinstance(positions,list): positions=positions.get('positions',[]) if isinstance(positions,dict) else []
-    if not isinstance(orders,list): orders=orders.get('orders',[]) if isinstance(orders,dict) else []
+    def finite(value):
+        try:return math.isfinite(float(value))
+        except (TypeError,ValueError):return False
+    account_metrics_verified=all(finite(account.get(key)) for key in ('balance','equity','availableMargin'))
+    positions=positions if isinstance(positions,list) else positions.get('positions') if isinstance(positions,dict) else None
+    if not isinstance(positions,list):
+        update_connection_status(mode,'RECOVERING','Position response was invalid')
+        update_risk_data_status(mode,False,'Positions were not returned in a verifiable format.')
+        raise HTTPException(502,f'{mode} position response was invalid')
     fills=[]
+    fills_verified=False
     if hasattr(client,'fill_history'):
         now_ms=int(datetime.now(timezone.utc).timestamp()*1000)
         start_ms=now_ms-7*24*60*60*1000
         try:
             fills=await client.fill_history(start_ms,now_ms)
-            if not isinstance(fills,list): fills=fills.get('fills',[]) if isinstance(fills,dict) else []
-        except BingXAPIError:
+            fills=fills if isinstance(fills,list) else fills.get('fills',fills.get('fill_orders')) if isinstance(fills,dict) else None
+            fills_verified=isinstance(fills,list)
+            if not fills_verified:fills=[]
+        except Exception:
             fills=[]
-    if not isinstance(open_orders,list): open_orders=open_orders.get('orders',[]) if isinstance(open_orders,dict) else []
+    open_orders=open_orders if isinstance(open_orders,list) else open_orders.get('orders') if isinstance(open_orders,dict) else None
+    if not isinstance(open_orders,list):
+        update_connection_status(mode,'RECOVERING','Open order response was invalid')
+        update_risk_data_status(mode,False,'Outstanding order states were not returned in a verifiable format.')
+        raise HTTPException(502,f'{mode} open order response was invalid')
+    positions_verified=all(isinstance(item,dict) and finite(item.get('positionAmt')) for item in positions)
+    open_orders_verified=all(isinstance(item,dict) and item.get('status') is not None for item in open_orders)
+    fills_verified=fills_verified and all(isinstance(item,dict) and
+        (item.get('orderId') is not None or item.get('orderID') is not None) and finite(item.get('time')) for item in fills)
     def order_trigger(order):
         for key in ('stopPrice','triggerPrice','price'):
             try:
@@ -186,10 +226,15 @@ async def exchange_snapshot(mode:str,force:bool=False)->dict:
         try:storage.set_setting(history_key,equity_history)
         except Exception:equity_history=[]
     history_status=getattr(client,'order_history_status',{})
-    history_verified=bool(history_status.get('verified'))
+    orders_verified=bool(history_status.get('verified',not history_error)) and not history_error and (isinstance(orders,list) if history_error else orders_valid)
+    orders_verified=orders_verified and all(isinstance(item,dict) for item in orders)
+    history_verified=orders_verified
     if history_error:
         history_status={**history_status,'status':'UNAVAILABLE','verified':False,
             'last_error':client._safe_exchange_message(history_error) if hasattr(client,'_safe_exchange_message') else 'Order history is temporarily unavailable.'}
+    risk_data_verified=bool(account is not None and account_metrics_verified and positions_verified and open_orders_verified and (history_verified or fills_verified))
+    risk_error=None if risk_data_verified else 'Daily trade activity could not be verified from orders or fills.'
+    update_risk_data_status(mode,risk_data_verified,risk_error)
     result={'asset':asset,'balance':number(account.get('balance')) if account else 0.0,
             'equity':number(account.get('equity')) if account else 0.0,
             'available_margin':number(account.get('availableMargin')) if account else 0.0,
@@ -197,11 +242,14 @@ async def exchange_snapshot(mode:str,force:bool=False)->dict:
             'realized_pnl':number(account.get('realisedProfit',account.get('realizedProfit'))) if account else 0.0,
             'unrealized_pnl':number(account.get('unrealizedProfit')) if account else 0.0,
             'positions':active_positions,'trades':fills if fills else orders,'orders':orders,'open_orders':open_orders,'equity_history':equity_history,
-            'trade_history_source':'fills' if fills else 'orders','order_history':history_status,
-            'history_verified':history_verified}
+            'fills':fills,
+            'trade_history_source':'fills' if fills_verified else 'orders' if history_verified else 'unavailable','order_history':history_status,
+            'history_verified':history_verified,'orders_verified':history_verified,
+            'fills_verified':fills_verified,'risk_data_verified':risk_data_verified,
+            'outstanding_orders_verified':open_orders_verified}
     exchange_cache[mode]={'at':datetime.now(timezone.utc),'data':result}
-    update_connection_status(mode,'CONNECTED' if not history_error else 'RECOVERING',
-        None if not history_error else 'Account data is connected; order history is recovering and new entries are paused.')
+    update_connection_status(mode,'CONNECTED' if risk_data_verified else 'RECOVERING',
+        None if risk_data_verified else risk_error)
     return result
 
 SESSION_COOKIE="quantpilot_session"
@@ -365,8 +413,8 @@ async def _execute_strategy_order(symbol:str,signal:dict,mode:str,candle_key:str
     if not math.isfinite(current) or current<=0 or not math.isfinite(atr) or atr<=0: return False
     client=environment_client(mode)
     account=await exchange_snapshot(mode,force=True)
-    if not account.get('history_verified',True):
-        update_connection_status(mode,'RECOVERING','Order history is not verified; new entries are paused while it recovers.')
+    if not account.get('risk_data_verified',True):
+        update_connection_status(mode,'RECOVERING','Daily trade activity is not verified; new entries are paused while risk data recovers.')
         return False
     if require_running and not (state['running'] and state.get('bot_environment')==mode and state['mode']==mode):return False
     if any(p.get('symbol')==symbol for p in account['positions']): return False
@@ -486,9 +534,9 @@ async def cycle(active_mode:str|None=None,allow_trading:bool=True):
         try:
             ext_account=await exchange_snapshot(ext_mode,force=True)
             execution_ready=await reconcile_uncertain_orders(ext_mode,environment_client(ext_mode),ext_account)
-            execution_ready=execution_ready and bool(ext_account.get('history_verified'))
-            if not ext_account.get('history_verified'):
-                update_connection_status(ext_mode,'RECOVERING','Order history is not verified; new entries are paused while it recovers.')
+            execution_ready=execution_ready and bool(ext_account.get('risk_data_verified',True))
+            if not ext_account.get('risk_data_verified',True):
+                update_connection_status(ext_mode,'RECOVERING','Daily trade activity is not verified; new entries are paused while risk data recovers.')
         except Exception as exc:
             execution_ready=False
             update_connection_status(ext_mode,'RECOVERING',f'{ext_mode} account sync failed; new entries are paused while the connection recovers.')
@@ -603,11 +651,19 @@ async def lifespan(app:FastAPI):
         else:
             try:
                 if resume_mode in {'DEMO','LIVE'}:
-                    account=await exchange_snapshot(resume_mode,force=True)
-                    if account['equity']<=0 or account['available_margin']<=0:
-                        raise RuntimeError('Positive exchange equity and available margin are required to resume.')
-                    if exchange_trades_today(account)>=min(int(risk['max_trades_per_day']),LIVE_DAILY_TRADE_LIMIT):
-                        raise RuntimeError('The daily trade limit has been reached; automation stayed stopped.')
+                    try:
+                        account=await exchange_snapshot(resume_mode,force=True)
+                    except (HTTPException,BingXAPIError):
+                        # Keep a previously enabled bot alive through an exchange
+                        # outage; runner cycles will hold entries until its full
+                        # risk snapshot and outstanding orders can be verified.
+                        update_connection_status(resume_mode,'RECOVERING','Account sync is retrying; the bot remains enabled and new entries are paused.')
+                        update_risk_data_status(resume_mode,False,'Account sync is unavailable during automatic recovery.')
+                    else:
+                        if account['equity']<=0 or account['available_margin']<=0:
+                            raise RuntimeError('Positive exchange equity and available margin are required to resume.')
+                        if account.get('risk_data_verified') and exchange_trades_today(account)>=min(int(risk['max_trades_per_day']),LIVE_DAILY_TRADE_LIMIT):
+                            raise RuntimeError('The daily trade limit has been reached; automation stayed stopped.')
                 state['running']=True;state['bot_environment']=resume_mode;state['safety_halt']=False
                 bot_stop_event=asyncio.Event()
                 bot_task=asyncio.create_task(runner(resume_mode))
@@ -722,8 +778,8 @@ class BotStart(BaseModel):
     confirm_live_bot:bool=False
 
 def external_risk_guard(mode:str,account:dict,current:float,body):
-    if not account.get('history_verified',True):
-        raise HTTPException(503,f'{mode} order history is not verified; trading is paused while account risk data recovers')
+    if not account.get('risk_data_verified',True):
+        raise HTTPException(503,f'{mode} daily trade activity is not verified; trading is paused while risk data recovers')
     balance=account['equity']
     if not math.isfinite(balance) or balance<=0: raise HTTPException(503,f'{mode} account equity is unavailable')
     available=float(account.get('available_margin',balance) or 0)
@@ -746,6 +802,22 @@ def external_risk_guard(mode:str,account:dict,current:float,body):
 
 def exchange_trades_today(account:dict)->int:
     today_ms=int(datetime.now(timezone.utc).replace(hour=0,minute=0,second=0,microsecond=0).timestamp()*1000)
+    # Prefer the order list because it distinguishes opening orders from
+    # reduce-only exits. Fill history is the verified fallback if allOrders is
+    # unavailable; count unique IDs conservatively there.
+    if not account.get('orders_verified',True) and account.get('fills_verified'):
+        fills=account.get('fills',account.get('trades',[]))
+        matched_fills=set()
+        for item in fills if isinstance(fills,list) else []:
+            if not isinstance(item,dict):continue
+            try:timestamp=int(float(item.get('time') or 0))
+            except (TypeError,ValueError):continue
+            if timestamp<today_ms:continue
+            identity=str(item.get('orderId') or item.get('orderID') or item.get('tradeId') or '')
+            if identity:matched_fills.add(identity)
+        return len(matched_fills)
+    if not account.get('risk_data_verified',True):
+        return min(int(risk['max_trades_per_day']),LIVE_DAILY_TRADE_LIMIT)
     orders=account.get('orders',account.get('trades',[]))
     matched=set()
     for item in orders if isinstance(orders,list) else []:
@@ -901,8 +973,8 @@ async def get_risk():
         if not isinstance(saved,dict) or saved.get('day')!=today:
             saved={'day':today,'equity':account['equity']}; write_trading_setting(key,saved)
         traded_today=exchange_trades_today(account)
-        history_verified=bool(account.get('history_verified'))
-        if not history_verified:
+        risk_data_verified=bool(account.get('risk_data_verified',account.get('history_verified')))
+        if not risk_data_verified:
             traded_today=min(int(risk['max_trades_per_day']),LIVE_DAILY_TRADE_LIMIT)
         if account.get('trade_history_source')=='fills':
             midnight_ms=int(datetime.now(timezone.utc).replace(hour=0,minute=0,second=0,microsecond=0).timestamp()*1000)
@@ -914,7 +986,7 @@ async def get_risk():
                         daily_pnl+=float(item.get('realizedPnl') or 0)+float(item.get('fee') or 0)
                 except (TypeError,ValueError):continue
         else:daily_pnl=account['equity']-float(saved.get('equity',account['equity']))
-        return {**risk,'trades_today':traded_today,'max_trades_per_day':min(int(risk['max_trades_per_day']),LIVE_DAILY_TRADE_LIMIT),'daily_realized_pnl':daily_pnl,'daily_loss_limit_cash':float(saved.get('equity',account['equity']))*risk['daily_loss_limit'],'open_positions':len(account['positions']),'max_open_positions':risk['max_open_positions'],'risk_status':'DATA_UNVERIFIED' if not history_verified else 'BLOCKED' if daily_pnl<=-(float(saved.get('equity',account['equity']))*risk['daily_loss_limit']) else 'NORMAL'}
+        return {**risk,'trades_today':traded_today,'max_trades_per_day':min(int(risk['max_trades_per_day']),LIVE_DAILY_TRADE_LIMIT),'daily_realized_pnl':daily_pnl,'daily_loss_limit_cash':float(saved.get('equity',account['equity']))*risk['daily_loss_limit'],'open_positions':len(account['positions']),'max_open_positions':risk['max_open_positions'],'risk_status':'DATA_UNVERIFIED' if not risk_data_verified else 'BLOCKED' if daily_pnl<=-(float(saved.get('equity',account['equity']))*risk['daily_loss_limit']) else 'NORMAL'}
     broker._roll_day()
     return {**risk,"trades_today":broker.trades_today,"daily_realized_pnl":broker.realized_today,"daily_loss_limit_cash":settings.starting_balance*risk['daily_loss_limit'],"open_positions":len(broker.positions),"max_open_positions":risk['max_open_positions'],"risk_status":"BLOCKED" if broker.realized_today<=-(settings.starting_balance*risk['daily_loss_limit']) else "NORMAL"}
 @app.put('/api/risk')
@@ -938,7 +1010,8 @@ async def vst_status():
             "vst_connection":state.get('connection_status',{}).get('DEMO'),
             "order_history":getattr(environment_client(state['mode']),'order_history_status',None) if state['mode'] in {'DEMO','LIVE'} else {"status":"NOT_REQUIRED","verified":True},
             "vst_order_history":vst.order_history_status,
-            "execution_paused":(bool(uncertain_orders(state['mode'])) or not getattr(environment_client(state['mode']),'order_history_status',{}).get('verified',False)) if state['mode'] in {'DEMO','LIVE'} else False}
+            "risk_data":state.get('risk_data_status',{}).get(state['mode']),
+            "execution_paused":(bool(uncertain_orders(state['mode'])) or not state.get('risk_data_status',{}).get(state['mode'],{}).get('verified',False)) if state['mode'] in {'DEMO','LIVE'} else False}
 @app.post('/api/vst/test')
 async def vst_test():
     if state['mode']!='DEMO': raise HTTPException(409,'Select Demo Trading before testing the demo account')

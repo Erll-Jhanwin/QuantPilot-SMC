@@ -177,8 +177,11 @@ def test_stale_order_history_is_visible_but_unverified_and_pauses_new_entries(mo
     assert status["verified"] is False
     monkeypatch.setattr(main,"environment_client",lambda _mode:client)
     monkeypatch.setitem(main.state,"mode","DEMO")
+    monkeypatch.setitem(main.state["risk_data_status"],"DEMO",{"status":"VERIFIED","verified":True,"last_success":None,"last_error":None})
     monkeypatch.setattr(main.storage,"get_setting",lambda _key,default=None:default)
-    assert main.bot_status_payload()["execution_paused"] is True
+    payload=main.bot_status_payload()
+    assert payload["execution_paused"] is False
+    assert payload["order_history"]["status"]=="RECOVERING"
 
 
 def test_order_history_outage_keeps_valid_account_snapshot_available(monkeypatch):
@@ -199,16 +202,57 @@ def test_order_history_outage_keeps_valid_account_snapshot_available(monkeypatch
     assert account["balance"]==1000
     assert account["positions"]==[]
     assert account["history_verified"] is False
+    assert account["risk_data_verified"] is False
     assert account["order_history"]["status"]=="UNAVAILABLE"
     assert main.state["connection_status"]["DEMO"]["status"]=="RECOVERING"
 
 
-def test_manual_risk_guard_fails_closed_when_order_history_is_unverified():
+def test_verified_fills_and_current_orders_allow_recovery_when_all_orders_is_down(monkeypatch):
+    today=int(main.datetime.now(main.timezone.utc).replace(hour=0,minute=0,second=0,microsecond=0).timestamp()*1000)+1000
+    class FakeClient:
+        order_history_status={"status":"UNAVAILABLE","verified":False,"last_error":"BingX returned 109500"}
+        def _safe_exchange_message(self,error):return "BingX returned 109500"
+        async def account_balance(self):return [{"asset":"VST","balance":"1000","equity":"1000","availableMargin":"900"}]
+        async def positions(self):return []
+        async def order_history(self,**_kwargs):raise BingXAPIError("BingX returned 109500",109500)
+        async def open_orders(self):return []
+        async def fill_history(self,*_args):return [{"orderId":"entry-1","tradeId":"fill-1","time":today}]
+    client=FakeClient()
+    monkeypatch.setattr(main,"environment_client",lambda _mode:client)
+    monkeypatch.setattr(main.storage,"get_setting",lambda _key,default=None:default)
+    monkeypatch.setattr(main.storage,"set_setting",lambda *_args,**_kwargs:None)
+    main.exchange_cache.pop("DEMO",None)
+    account=asyncio.run(main.exchange_snapshot("DEMO",force=True))
+    assert account["history_verified"] is False
+    assert account["fills_verified"] is True
+    assert account["risk_data_verified"] is True
+    assert account["outstanding_orders_verified"] is True
+    assert main.exchange_trades_today(account)==1
+    assert main.state["risk_data_status"]["DEMO"]["verified"] is True
+
+
+def test_manual_risk_guard_fails_closed_when_daily_trade_activity_is_unverified():
     body=main.VSTOrder(symbol="BTC-USDT",side="LONG",quantity=0.001,stop_loss=99,take_profit=103,confirm_demo_order=True)
-    account={"history_verified":False,"equity":1000,"available_margin":1000,"positions":[],"orders":[]}
-    with pytest.raises(HTTPException,match="order history is not verified") as error:
+    account={"history_verified":False,"risk_data_verified":False,"equity":1000,"available_margin":1000,"positions":[],"orders":[]}
+    with pytest.raises(HTTPException,match="daily trade activity is not verified") as error:
         main.external_risk_guard("DEMO",account,100,body)
     assert error.value.status_code==503
+
+
+def test_fill_history_substitutes_for_failed_display_history_without_weakening_trade_limit(monkeypatch):
+    monkeypatch.setattr(main.storage,"get_setting",lambda _key,default=None:default)
+    monkeypatch.setattr(main.storage,"set_setting",lambda *_args,**_kwargs:None)
+    today=int(main.datetime.now(main.timezone.utc).replace(hour=0,minute=0,second=0,microsecond=0).timestamp()*1000)+1000
+    fills=[{"orderId":"entry-1","tradeId":"fill-1","time":today},{"orderId":"entry-1","tradeId":"fill-2","time":today+1}]
+    account={"orders":[],"orders_verified":False,"fills":fills,"fills_verified":True,"risk_data_verified":True,
+        "equity":1000,"available_margin":1000,"positions":[]}
+    assert main.exchange_trades_today(account)==1
+    assert main.exchange_trades_today({**account,"orders_verified":True})==0
+    body=main.VSTOrder(symbol="BTC-USDT",side="LONG",quantity=0.001,stop_loss=99,take_profit=103,confirm_demo_order=True)
+    main.external_risk_guard("DEMO",account,100,body)
+    capped={**account,"fills":[{"orderId":str(i),"time":today} for i in range(10)]}
+    with pytest.raises(HTTPException,match="daily trade limit"):
+        main.external_risk_guard("DEMO",capped,100,body)
 
 
 def test_timestamp_failure_resynchronizes_and_rebuilds_read_signature(monkeypatch):
@@ -787,6 +831,42 @@ def test_live_bot_start_requires_funded_exchange_account(monkeypatch):
     with pytest.raises(HTTPException,match="positive BingX equity and available margin") as error:
         asyncio.run(main.start_bot(main.BotStart(confirm_live_bot=True)))
     assert error.value.status_code==403
+
+
+def test_saved_bot_stays_enabled_and_recovers_after_startup_account_outage(monkeypatch):
+    saved_runtime={"active_environment":"DEMO","states":{
+        "PAPER":{"status":"STOPPED","error":None},
+        "DEMO":{"status":"RUNNING","error":None},
+        "LIVE":{"status":"STOPPED","error":None},}}
+    def get_setting(key,default=None):
+        if key=="trading_environment":return "DEMO"
+        if key=="max_open_positions_v5_migrated":return True
+        if key=="bot_runtime":return saved_runtime
+        if key.startswith("risk_") or key.startswith("last_entry_"):return default
+        return default
+    async def fail_snapshot(*_args,**_kwargs):raise HTTPException(502,"temporary account outage")
+    async def idle_runner(_mode):await main.bot_stop_event.wait()
+    async def no_op(*_args,**_kwargs):pass
+    monkeypatch.setattr(main.storage,"init_db",lambda:None)
+    monkeypatch.setattr(main.storage,"get_setting",get_setting)
+    monkeypatch.setattr(main.storage,"set_setting",lambda *_args,**_kwargs:None)
+    monkeypatch.setattr(main.storage,"close_db",lambda:None)
+    monkeypatch.setattr(main.broker,"restore",lambda:None)
+    monkeypatch.setattr(main,"close_market_client",no_op)
+    monkeypatch.setattr(main,"exchange_snapshot",fail_snapshot)
+    monkeypatch.setattr(main,"runner",idle_runner)
+    monkeypatch.setattr(main.settings,"enable_vst_orders",True)
+    monkeypatch.setattr(main.vst,"_api_key","test-key")
+    monkeypatch.setattr(main.vst,"_secret","test-secret")
+    monkeypatch.setattr(main,"bot_task",None)
+    async def check():
+        async with main.lifespan(main.app):
+            assert main.state["running"] is True
+            assert main.state["bot_environment"]=="DEMO"
+            assert main.state["bot_states"]["DEMO"]["status"]=="RUNNING"
+            assert main.state["connection_status"]["DEMO"]["status"]=="RECOVERING"
+            assert main.state["risk_data_status"]["DEMO"]["verified"] is False
+    asyncio.run(check())
 
 
 def test_bot_start_stop_status_persists_and_environment_switch_is_blocked(monkeypatch):

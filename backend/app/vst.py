@@ -167,6 +167,12 @@ class BingXClient:
         raw = json.dumps([self.environment, "/openApi/swap/v2/trade/order", safe_params], sort_keys=True, separators=(",", ":"), default=str)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
+    def _invalidate_order_history(self) -> None:
+        # A just-submitted order must not be hidden behind the short-lived
+        # history cache when the next risk snapshot checks the daily cap.
+        self._order_history_cache.clear()
+        self._order_history_state = "NOT_CHECKED"
+
     def _check_order_retry_cooldown(self, fingerprint: str | None) -> None:
         if not fingerprint:
             return
@@ -346,6 +352,10 @@ class BingXClient:
         self._check_order_retry_cooldown(fingerprint)
         if not self.configured:
             raise BingXAPIError(f"{self.environment} API credentials are not configured")
+        if method.upper() == "POST" and path in {
+            "/openApi/swap/v2/trade/order", "/openApi/swap/v2/trade/order/test",
+        }:
+            self._invalidate_order_history()
         headers = {"X-BX-APIKEY": self._api_key, "X-SOURCE-KEY": "BX-AI-SKILL"}
         # Reads are safe to retry. Never replay a write: a timeout or 5xx can
         # happen after BingX accepted it, so callers must reconcile by order ID.

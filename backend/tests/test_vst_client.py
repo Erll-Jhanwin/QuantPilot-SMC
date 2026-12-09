@@ -11,21 +11,66 @@ from pydantic import ValidationError
 from app import main
 from app.vst import BingXAPIError, BingXClient
 
+_ORIGINAL_SYNC_SERVER_TIME = BingXClient.sync_server_time
+
+
+@pytest.fixture(autouse=True)
+def mock_server_time_sync(monkeypatch):
+    async def use_cached_offset(self, force=False):
+        return self._server_time_offset_ms
+    monkeypatch.setattr(BingXClient, "sync_server_time", use_cached_offset)
+
 
 def test_signing_uses_raw_sorted_values_before_url_encoding(monkeypatch):
-    monkeypatch.setattr("app.vst.time.time", lambda: 1.234)
+    monkeypatch.setattr("app.vst.time.time_ns", lambda: 1_234_000_000)
     client = BingXClient("key-is-private", "secret-is-private", "https://open-api-vst.bingx.com", "BingX VST")
+    client._server_time_offset_ms = 345
     query = client._signed_query({
         "symbol": "BTC-USDT",
         "stopLoss": '{"type":"STOP_MARKET","stopPrice":46500.0}',
+        "recvWindow": 4000,
     })
     values = dict(parse_qsl(query))
-    canonical = 'recvWindow=5000&stopLoss={"type":"STOP_MARKET","stopPrice":46500.0}&symbol=BTC-USDT&timestamp=1234'
+    canonical = 'recvWindow=4000&stopLoss={"type":"STOP_MARKET","stopPrice":46500.0}&symbol=BTC-USDT&timestamp=1579'
     expected = hmac.new(b"secret-is-private", canonical.encode(), hashlib.sha256).hexdigest()
     assert values["signature"] == expected
     assert values["stopLoss"] == '{"type":"STOP_MARKET","stopPrice":46500.0}'
     assert "key-is-private" not in query
     assert "secret-is-private" not in query
+
+
+@pytest.mark.parametrize(("base_url","environment"),[
+    ("https://open-api-vst.bingx.com","BingX VST"),
+    ("https://open-api.bingx.com","BingX live"),
+])
+def test_server_time_sync_compensates_for_local_clock_offset(monkeypatch,base_url,environment):
+    times=iter([1_000_000_000_000,1_000_010_000_000])
+    monkeypatch.setattr("app.vst.time.time_ns",lambda:next(times))
+    class FakeResponse:
+        status_code=200
+        is_error=False
+        def json(self):return {"code":0,"data":{"serverTime":1_000_505}}
+    class FakeClient:
+        async def __aenter__(self):return self
+        async def __aexit__(self,*_args):return False
+        async def get(self,url):
+            assert url==base_url+"/openApi/swap/v2/server/time"
+            return FakeResponse()
+    monkeypatch.setattr("app.vst.httpx.AsyncClient",lambda **_kwargs:FakeClient())
+    client=BingXClient("test-key","test-secret",base_url,environment)
+    monkeypatch.setattr(client,"sync_server_time",_ORIGINAL_SYNC_SERVER_TIME.__get__(client,BingXClient))
+    assert asyncio.run(client.sync_server_time(force=True))==500
+    # Server time 1,000,505 vs midpoint local time 1,000,005.
+    assert client._server_time_offset_ms==500
+    monkeypatch.setattr("app.vst.time.time_ns",lambda:1_000_020_000_000)
+    assert dict(parse_qsl(client._signed_query({"symbol":"BTC-USDT"})))['timestamp']=="1000520"
+
+
+@pytest.mark.parametrize("recv_window",[0,5001,"5000.0",True])
+def test_signed_query_rejects_invalid_recv_window(recv_window):
+    client=BingXClient("key","secret","https://open-api.bingx.com","BingX live")
+    with pytest.raises(BingXAPIError,match="recvWindow"):
+        client._signed_query({"symbol":"BTC-USDT","recvWindow":recv_window})
 
 
 def test_missing_credentials_fail_closed_without_network():
@@ -71,6 +116,54 @@ def test_read_109500_uses_bounded_exponential_retries(monkeypatch):
     assert error.value.code=="109500"
     assert len(calls)==3
     assert delays==[0.25,0.5]
+
+
+def test_timestamp_failure_resynchronizes_and_rebuilds_read_signature(monkeypatch):
+    requests=[];sync_calls=[];ticks=iter([1_800_000_000_000_000_000,1_800_000_001_000_000_000])
+    class FakeResponse:
+        status_code=200
+        is_error=False
+        def __init__(self,payload):self.payload=payload
+        def json(self):return self.payload
+    class FakeClient:
+        async def __aenter__(self):return self
+        async def __aexit__(self,*_args):return False
+        async def request(self,_method,url,**_kwargs):
+            requests.append(dict(parse_qsl(url.split("?",1)[1])))
+            if len(requests)==1:return FakeResponse({"code":109400,"msg":"timestamp is invalid"})
+            return FakeResponse({"code":0,"data":{"orders":[]}})
+    async def sync(force=False):
+        sync_calls.append(force)
+        client._server_time_offset_ms += 10 if force else 0
+        return client._server_time_offset_ms
+    monkeypatch.setattr("app.vst.time.time_ns",lambda:next(ticks))
+    monkeypatch.setattr("app.vst.httpx.AsyncClient",lambda **_kwargs:FakeClient())
+    client=BingXClient("key","secret","https://open-api-vst.bingx.com","BingX VST")
+    monkeypatch.setattr(client,"sync_server_time",sync)
+    result=asyncio.run(client.order_history())
+    assert result=={"orders":[]}
+    assert sync_calls==[False,True,False]
+    assert len(requests)==2
+    assert int(requests[1]["timestamp"])>int(requests[0]["timestamp"])
+    assert requests[0]["signature"]!=requests[1]["signature"]
+
+
+def test_order_history_validates_and_passes_seven_day_range():
+    class CaptureClient(BingXClient):
+        async def request(self,method,path,params=None):
+            self.captured=(method,path,params)
+            return []
+    client=CaptureClient("key","secret","https://open-api-vst.bingx.com","BingX VST")
+    start=1_800_000_000_000
+    assert asyncio.run(client.order_history("BTC-USDT",1000,start,start+7*24*60*60*1000))==[]
+    assert client.captured==("GET","/openApi/swap/v2/trade/allOrders",{
+        "limit":1000,"symbol":"BTC-USDT","startTime":start,"endTime":start+7*24*60*60*1000})
+    with pytest.raises(BingXAPIError,match="seven days"):
+        asyncio.run(client.order_history(start_time=start,end_time=start+7*24*60*60*1000+1))
+    with pytest.raises(BingXAPIError,match="supplied together"):
+        asyncio.run(client.order_history(start_time=start))
+    with pytest.raises(BingXAPIError,match="at or after"):
+        asyncio.run(client.order_history(start_time=start+1,end_time=start))
 
 
 def test_order_write_is_never_replayed_on_109500(monkeypatch):

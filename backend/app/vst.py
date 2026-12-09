@@ -17,6 +17,12 @@ LIVE_BASE = "https://open-api.bingx.com"
 TIMEOUT_SECONDS = 10.0
 MAX_READ_ATTEMPTS = 3
 RETRYABLE_EXCHANGE_CODES = {"100500", "109500", "110500"}
+TIMESTAMP_ERROR_CODES = {"100421"}
+DEFAULT_RECV_WINDOW_MS = 5000
+MAX_RECV_WINDOW_MS = 5000
+SERVER_TIME_PATH = "/openApi/swap/v2/server/time"
+SERVER_TIME_CACHE_SECONDS = 60.0
+MAX_HISTORY_RANGE_MS = 7 * 24 * 60 * 60 * 1000
 
 
 class BingXAPIError(RuntimeError):
@@ -38,15 +44,29 @@ class BingXClient:
         self.environment = environment
         self._contract_cache: dict[str, tuple[float, dict]] = {}
         self._invalid_order_requests: dict[str, float] = {}
+        self._server_time_offset_ms = 0
+        self._server_time_synced_at = 0.0
+        self._server_time_lock = asyncio.Lock()
 
     @property
     def configured(self) -> bool:
         return bool(self._api_key and self._secret)
 
-    def _signed_query(self, params: dict) -> str:
+    def _signed_query(self, params: dict, timestamp_ms: int | None = None) -> str:
         if not self.configured:
             raise BingXAPIError(f"{self.environment} API credentials are not configured")
-        data = {**params, "timestamp": int(time.time() * 1000), "recvWindow": 5000}
+        supplied_window = params.get("recvWindow", DEFAULT_RECV_WINDOW_MS)
+        try:
+            recv_window = int(supplied_window)
+        except (TypeError, ValueError):
+            raise BingXAPIError(f"{self.environment} recvWindow must be an integer from 1 to {MAX_RECV_WINDOW_MS}") from None
+        if isinstance(supplied_window, bool) or recv_window < 1 or recv_window > MAX_RECV_WINDOW_MS or str(recv_window) != str(supplied_window):
+            raise BingXAPIError(f"{self.environment} recvWindow must be an integer from 1 to {MAX_RECV_WINDOW_MS}")
+        data = {key: value for key, value in params.items() if key not in {"timestamp", "signature", "recvWindow"}}
+        data.update({
+            "timestamp": int(timestamp_ms if timestamp_ms is not None else time.time_ns() // 1_000_000 + self._server_time_offset_ms),
+            "recvWindow": recv_window,
+        })
         canonical = "&".join(f"{key}={value}" for key, value in sorted(data.items()))
         signature = hmac.new(self._secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
         query = "&".join(
@@ -66,6 +86,49 @@ class BingXClient:
         )
         message = re.sub(r"[\x00-\x1f\x7f]", " ", message)
         return " ".join(message.split())[:240]
+
+    async def sync_server_time(self, force: bool = False) -> int:
+        """Measure this environment's BingX clock offset using the public time endpoint."""
+        now_mono = time.monotonic()
+        if not force and now_mono - self._server_time_synced_at < SERVER_TIME_CACHE_SECONDS:
+            return self._server_time_offset_ms
+        async with self._server_time_lock:
+            now_mono = time.monotonic()
+            if not force and now_mono - self._server_time_synced_at < SERVER_TIME_CACHE_SECONDS:
+                return self._server_time_offset_ms
+            last_error = None
+            for attempt in range(MAX_READ_ATTEMPTS):
+                sent_at_ms = time.time_ns() // 1_000_000
+                try:
+                    async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS, follow_redirects=False) as client:
+                        response = await client.get(f"{self.base_url}{SERVER_TIME_PATH}")
+                    received_at_ms = time.time_ns() // 1_000_000
+                    try:
+                        payload = response.json()
+                    except (ValueError, json.JSONDecodeError):
+                        payload = None
+                    data = payload.get("data") if isinstance(payload, dict) else None
+                    server_time = data.get("serverTime") if isinstance(data, dict) else None
+                    if response.is_error or not isinstance(server_time, (int, float)) or isinstance(server_time, bool):
+                        code = payload.get("code") if isinstance(payload, dict) else None
+                        message = self._safe_exchange_message(payload.get("msg")) if isinstance(payload, dict) else ""
+                        last_error = f"HTTP {response.status_code}" if response.is_error else f"invalid server-time response{f' (code {code})' if code is not None else ''}{': ' + message if message else ''}"
+                    else:
+                        server_time = int(server_time)
+                        if server_time <= 0:
+                            last_error = "invalid server-time value"
+                        else:
+                            midpoint_ms = (sent_at_ms + received_at_ms) // 2
+                            self._server_time_offset_ms = server_time - midpoint_ms
+                            self._server_time_synced_at = time.monotonic()
+                            return self._server_time_offset_ms
+                except httpx.TimeoutException:
+                    last_error = "server-time request timed out"
+                except httpx.TransportError:
+                    last_error = "server-time network request failed"
+                if attempt + 1 < MAX_READ_ATTEMPTS:
+                    await asyncio.sleep(min(0.25 * (2 ** attempt), 1.0))
+            raise BingXAPIError(f"{self.environment} GET {SERVER_TIME_PATH} failed; authenticated requests paused ({last_error or 'unknown error'})") from None
 
     def _request_fingerprint(self, method: str, path: str, params: dict) -> str | None:
         if method.upper() != "POST" or path not in {
@@ -253,7 +316,8 @@ class BingXClient:
         self._validate_order_request(method, path, params)
         fingerprint = self._request_fingerprint(method, path, params)
         self._check_order_retry_cooldown(fingerprint)
-        query = self._signed_query(params)
+        if not self.configured:
+            raise BingXAPIError(f"{self.environment} API credentials are not configured")
         headers = {"X-BX-APIKEY": self._api_key, "X-SOURCE-KEY": "BX-AI-SKILL"}
         # Reads are safe to retry. Never replay a write: a timeout or 5xx can
         # happen after BingX accepted it, so callers must reconcile by order ID.
@@ -265,6 +329,10 @@ class BingXClient:
         last_transport_error = None
         for attempt in range(attempts):
             try:
+                await self.sync_server_time()
+                # Generate timestamp and signature immediately before every
+                # attempt so a retry can never reuse a stale signed query.
+                query = self._signed_query(params)
                 async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS, follow_redirects=False) as client:
                     response = await client.request(method, f"{self.base_url}{path}?{query}", headers=headers)
                 try:
@@ -272,13 +340,25 @@ class BingXClient:
                 except (ValueError, json.JSONDecodeError):
                     payload = None
                 code = payload.get("code") if isinstance(payload, dict) else None
+                message = payload.get("msg", "") if isinstance(payload, dict) else ""
+                timestamp_error = (
+                    str(code) in TIMESTAMP_ERROR_CODES
+                    or str(code) == "109400" and bool(re.search(r"timestamp|time\s*stamp", str(message), re.IGNORECASE))
+                )
                 retryable = (
                     is_read and attempt + 1 < attempts and (
+                        timestamp_error
+                        or
                         code is not None and str(code) in RETRYABLE_EXCHANGE_CODES
                         or response.status_code >= 500
                         or payload is None and not response.is_error
                     )
                 )
+                if timestamp_error:
+                    # A write is never replayed, but refresh the environment
+                    # offset so a later explicitly authorized request is signed
+                    # with corrected server time.
+                    await self.sync_server_time(force=True)
                 if not retryable:
                     break
             except httpx.TimeoutException:
@@ -304,6 +384,10 @@ class BingXClient:
         code = payload.get("code")
         if code not in (0, "0", None):
             safe_msg = self._safe_exchange_message(payload.get("msg"))
+            if str(code) in TIMESTAMP_ERROR_CODES:
+                raise BingXAPIError(f"{self.environment} {method.upper()} {path} timestamp was rejected after server-time resynchronization (code {code}){': ' + safe_msg if safe_msg else ''}", code)
+            if str(code) == "109400" and re.search(r"timestamp|time\s*stamp", str(payload.get("msg", "")), re.IGNORECASE):
+                raise BingXAPIError(f"{self.environment} {method.upper()} {path} timestamp was rejected after server-time resynchronization (109400){': ' + safe_msg if safe_msg else ''}", code)
             if str(code) == "109500":
                 retry_note = "; read retries exhausted; safe to retry this read later" if is_read else "; do not replay the write until its clientOrderId has been reconciled"
                 raise BingXAPIError(f"{self.environment} {method.upper()} {path} failed (code {code}){': ' + safe_msg if safe_msg else ''}{retry_note}", code)
@@ -333,10 +417,38 @@ class BingXClient:
         params = {"symbol": symbol} if symbol else {}
         return await self.request("GET", "/openApi/swap/v2/trade/openOrders", params)
 
-    async def order_history(self, symbol: str | None = None, limit: int = 500):
-        params = {"limit": min(max(int(limit), 1), 500)}
+    async def order_history(
+        self,
+        symbol: str | None = None,
+        limit: int = 500,
+        start_time: int | None = None,
+        end_time: int | None = None,
+    ):
+        try:
+            page_limit = int(limit)
+        except (TypeError, ValueError):
+            raise BingXAPIError(f"{self.environment} order history limit must be an integer from 1 to 1000") from None
+        if isinstance(limit, bool) or str(page_limit) != str(limit) or not 1 <= page_limit <= 1000:
+            raise BingXAPIError(f"{self.environment} order history limit must be an integer from 1 to 1000")
+        params = {"limit": page_limit}
         if symbol:
+            if not re.fullmatch(r"[A-Z0-9]+-[A-Z0-9]+", symbol):
+                raise BingXAPIError(f"{self.environment} symbol must use uppercase BASE-QUOTE format, such as BTC-USDT")
             params["symbol"] = symbol
+        if (start_time is None) != (end_time is None):
+            raise BingXAPIError(f"{self.environment} order history startTime and endTime must be supplied together")
+        if start_time is not None and end_time is not None:
+            try:
+                start_ms, end_ms = int(start_time), int(end_time)
+            except (TypeError, ValueError):
+                raise BingXAPIError(f"{self.environment} order history startTime and endTime must be millisecond timestamps") from None
+            if isinstance(start_time, bool) or isinstance(end_time, bool) or str(start_ms) != str(start_time) or str(end_ms) != str(end_time):
+                raise BingXAPIError(f"{self.environment} order history startTime and endTime must be integer millisecond timestamps")
+            if start_ms <= 0 or end_ms < start_ms:
+                raise BingXAPIError(f"{self.environment} order history endTime must be at or after startTime")
+            if end_ms - start_ms > MAX_HISTORY_RANGE_MS:
+                raise BingXAPIError(f"{self.environment} order history range cannot exceed seven days")
+            params.update({"startTime": start_ms, "endTime": end_ms})
         return await self.request("GET", "/openApi/swap/v2/trade/allOrders", params)
 
     async def order_details(self, symbol: str, order_id: str | int | None = None, client_order_id: str | None = None):

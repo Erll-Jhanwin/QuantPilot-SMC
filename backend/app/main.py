@@ -14,13 +14,62 @@ from . import storage
 from .backtest import run_backtest
 from .vst import vst, live, BingXAPIError
 
-state={"running":False,"last_cycle":None,"errors":[],"signals":{},"mode":"PAPER"}
-prices={}; market_cache={}; last_entry_candle={}; bot_task=None; clients:set[WebSocket]=set()
+BOT_ENVIRONMENTS=('PAPER','DEMO','LIVE')
+state={"running":False,"last_cycle":None,"errors":[],"signals":{},"mode":"PAPER",
+       "bot_environment":None,"bot_states":{mode:{"status":"STOPPED","error":None} for mode in BOT_ENVIRONMENTS}}
+prices={}; market_cache={}; last_entry_candle={}; bot_task=None; bot_task_environment=None; bot_stop_event=asyncio.Event(); clients:set[WebSocket]=set()
 exchange_cache={}
+bot_control_lock=asyncio.Lock()
+environment_action_lock=asyncio.Lock()
+cycle_lock=asyncio.Lock()
+exchange_order_lock=asyncio.Lock()
 LIVE_DAILY_TRADE_LIMIT=10
 AUTO_STOP_LOSS_USD=1.0
 AUTO_TAKE_PROFIT_USD=3.0
 risk={"risk_per_trade":settings.risk_per_trade,"max_open_positions":settings.max_open_positions,"daily_loss_limit":settings.daily_loss_limit,"leverage":settings.leverage,"sl_atr_multiplier":settings.sl_atr_multiplier,"risk_reward":settings.risk_reward,"taker_fee_rate":settings.taker_fee_rate,"max_trades_per_day":settings.max_trades_per_day,"min_signal_score":settings.min_signal_score}
+
+def _normalise_bot_states(value):
+    states={mode:{"status":"STOPPED","error":None} for mode in BOT_ENVIRONMENTS}
+    if isinstance(value,dict):
+        for mode in BOT_ENVIRONMENTS:
+            saved=value.get(mode)
+            if isinstance(saved,dict) and saved.get('status') in {'RUNNING','STOPPED','ERROR'}:
+                states[mode]={"status":saved['status'],"error":saved.get('error'),
+                    **({"started_at":saved['started_at']} if saved.get('started_at') else {}),
+                    **({"updated_at":saved['updated_at']} if saved.get('updated_at') else {})}
+    return states
+
+def set_bot_status(mode:str,status:str,error:str|None=None):
+    if mode not in BOT_ENVIRONMENTS:return
+    records=_normalise_bot_states(state.get('bot_states'))
+    previous=records[mode]
+    records[mode]={"status":status,"error":error,
+        **({"started_at":previous.get('started_at')} if status=='RUNNING' and previous.get('started_at') else {}),
+        "updated_at":datetime.now(timezone.utc).isoformat()}
+    if status=='RUNNING':records[mode]['started_at']=datetime.now(timezone.utc).isoformat()
+    state['bot_states']=records
+    state['running']=status=='RUNNING'
+    state['bot_environment']=mode if status=='RUNNING' else None
+    state['safety_halt']=status=='ERROR'
+    try:
+        storage.set_setting('bot_runtime',{"states":records,"active_environment":state['bot_environment']})
+        storage.set_setting('bot_running',state['running'])
+    except Exception:
+        if status=='RUNNING':
+            state['running']=False;state['bot_environment']=None
+            records[mode]={"status":"ERROR","error":"Trading state could not be persisted; the bot did not start."}
+            state['bot_states']=records;state['safety_halt']=True
+            try:storage.set_setting('bot_runtime',{"states":records,"active_environment":None})
+            except Exception:pass
+
+def bot_status_payload():
+    records=_normalise_bot_states(state.get('bot_states'))
+    mode=state.get('mode','PAPER')
+    selected=records.get(mode,{"status":"STOPPED","error":None})
+    active=state.get('bot_environment')
+    return {"running":bool(active and records.get(active,{}).get('status')=='RUNNING'),
+        "bot_environment":active,"bot_status":selected.get('status','STOPPED'),
+        "bot_error":selected.get('error'),"bot_states":records}
 
 def read_trading_setting(key,default):
     try:return storage.get_setting(key,default)
@@ -157,7 +206,7 @@ async def snapshot():
             if frame is not None and not frame.empty:
                 market[symbol]=json.loads(enrich(frame).tail(120).to_json(orient='records'))
         risk_snapshot=await get_risk()
-        return {'running':state['running'],'last_cycle':state['last_cycle'],'errors':state['errors'][-8:],'signals':state['signals'],
+        return {**bot_status_payload(),'last_cycle':state['last_cycle'],'errors':state['errors'][-8:],'signals':state['signals'],
                 'prices':prices,'balance':account['balance'],'equity':account['equity'],'unrealized_pnl':account['unrealized_pnl'],
                 'realized_pnl':account['realized_pnl'],'available_margin':account['available_margin'],'used_margin':account['used_margin'],
                 'balance_asset':account['asset'],'positions':account['positions'],'trades':account['trades'],'orders':account['orders'],
@@ -172,7 +221,7 @@ async def snapshot():
         if frame is not None and not frame.empty:
             enriched=enrich(frame).tail(120)
             market[symbol]=json.loads(enriched.to_json(orient='records'))
-    return {"running":state['running'],"last_cycle":state['last_cycle'],"errors":state['errors'][-8:],"signals":state['signals'],"prices":prices,"balance":broker.balance,"equity":equity,"unrealized_pnl":unrealized,"positions":[p.__dict__ for p in broker.positions],"trades":storage.get_trades(100),"equity_history":storage.get_equity(500),"market":market,"paper_mode":True,"mode":state['mode'],"risk":risk_snapshot,"symbols":SYMBOLS,"trades_today":broker.trades_today,"max_trades_per_day":settings.max_trades_per_day}
+    return {**bot_status_payload(),'last_cycle':state['last_cycle'],'errors':state['errors'][-8:],'signals':state['signals'],'prices':prices,'balance':broker.balance,'equity':equity,'unrealized_pnl':unrealized,'positions':[p.__dict__ for p in broker.positions],'trades':storage.get_trades(100),'equity_history':storage.get_equity(500),'market':market,'paper_mode':True,'mode':state['mode'],'risk':risk_snapshot,'symbols':SYMBOLS,'trades_today':broker.trades_today,'max_trades_per_day':settings.max_trades_per_day}
 async def broadcast():
     msg=await snapshot(); dead=[]
     for ws in list(clients):
@@ -180,13 +229,12 @@ async def broadcast():
         except Exception: dead.append(ws)
     for ws in dead: clients.discard(ws)
 
-def halt_automated_trading(message:str):
-    state['running']=False
-    state['safety_halt']=True
+def halt_automated_trading(message:str,mode:str|None=None):
+    selected=mode or state.get('bot_environment') or state['mode']
     state['errors'].append(message)
     state['errors']=state['errors'][-40:]
-    try:storage.set_setting('bot_running',False)
-    except Exception:pass
+    set_bot_status(selected,'ERROR',message)
+    bot_stop_event.set()
 
 def unwrap_exchange_order(value):
     current=value
@@ -223,7 +271,7 @@ async def confirm_external_order(mode:str,client,symbol:str,side:str,result:dict
         raise BingXAPIError(f'{mode} fill or attached TP/SL could not be verified')
     return confirmed,account
 
-async def _execute_strategy_order(symbol:str,signal:dict,mode:str,candle_key:str|None=None,account_snapshot:dict|None=None)->bool:
+async def _execute_strategy_order(symbol:str,signal:dict,mode:str,candle_key:str|None=None,account_snapshot:dict|None=None,require_running:bool=False)->bool:
     if mode not in {'DEMO','LIVE'}: return False
     if mode=='DEMO' and not settings.enable_vst_orders: return False
     if mode=='LIVE' and not settings.enable_live_trading: return False
@@ -234,11 +282,13 @@ async def _execute_strategy_order(symbol:str,signal:dict,mode:str,candle_key:str
     entry_key=f'{mode}:{symbol}'
     if candle_key and last_entry_candle.get(entry_key)==candle_key:return False
     frame=await fetch_klines(symbol,'1m',2,market_base(mode))
+    if require_running and not (state['running'] and state.get('bot_environment')==mode and state['mode']==mode):return False
     current=float(frame.iloc[-1].close)
     atr=float(signal.get('atr') or 0)
     if not math.isfinite(current) or current<=0 or not math.isfinite(atr) or atr<=0: return False
     client=environment_client(mode)
-    account=account_snapshot or await exchange_snapshot(mode,force=True)
+    account=await exchange_snapshot(mode,force=True)
+    if require_running and not (state['running'] and state.get('bot_environment')==mode and state['mode']==mode):return False
     if any(p.get('symbol')==symbol for p in account['positions']): return False
     if any(o.get('symbol')==symbol and str(o.get('type','')).upper()=='MARKET' for o in account.get('open_orders',[]) if isinstance(o,dict)):
         return False
@@ -260,15 +310,17 @@ async def _execute_strategy_order(symbol:str,signal:dict,mode:str,candle_key:str
     candle_key=candle_key or datetime.now(timezone.utc).isoformat()
     digest=hashlib.sha256(f'{mode}:{symbol}:{candle_key}'.encode()).hexdigest()[:28]
     client_order_id=f'qp{mode[0].lower()}{digest}'
+    if not storage.reserve_strategy_entry(mode,symbol,candle_key):return False
     # Record the attempted candle before sending. A timeout must never cause an
     # automatic retry with a new market order for the same signal.
     last_entry_candle[entry_key]=candle_key
     try:
         write_trading_setting(f'last_entry_{mode}_{symbol}',candle_key)
-        test_result=await client.test_market_order(symbol,'BUY' if side=='LONG' else 'SELL',side,quantity,stop,target,client_order_id)
+        test_result=await client.test_market_order(symbol,'BUY' if side=='LONG' else 'SELL',side,quantity,stop,target,client_order_id,reference_price=current)
         if not isinstance(test_result,dict):raise BingXAPIError(f'{mode} order parameter test was not confirmed')
+        if require_running and not (state['running'] and state.get('bot_environment')==mode and state['mode']==mode):return False
         result=await client.place_market_order(symbol,'BUY' if side=='LONG' else 'SELL',side,quantity,stop,target,
-            risk['leverage'],client_order_id=client_order_id)
+            risk['leverage'],client_order_id=client_order_id,reference_price=current)
         confirmed,verified=await confirm_external_order(mode,client,symbol,side,result,client_order_id)
         order_id=confirmed.get('orderId') or confirmed.get('orderID') or client_order_id
         position=next((p for p in verified['positions'] if p.get('symbol')==symbol and p.get('side')==side),None)
@@ -282,12 +334,14 @@ async def _execute_strategy_order(symbol:str,signal:dict,mode:str,candle_key:str
         halt_automated_trading(f'{mode} order confirmation uncertain for {symbol}; automation stopped. Reconcile the BingX account before restarting.')
         raise exc
 
-async def execute_strategy_order(symbol:str,signal:dict,mode:str,candle_key:str|None=None,account_snapshot:dict|None=None)->bool:
+async def execute_strategy_order(symbol:str,signal:dict,mode:str,candle_key:str|None=None,account_snapshot:dict|None=None,require_running:bool=False)->bool:
     in_flight=state.setdefault('entry_in_flight',set())
     key=f'{mode}:{symbol}'
     if key in in_flight:return False
     in_flight.add(key)
-    try:return await _execute_strategy_order(symbol,signal,mode,candle_key,account_snapshot)
+    try:
+        async with exchange_order_lock:
+            return await _execute_strategy_order(symbol,signal,mode,candle_key,account_snapshot,require_running)
     finally:in_flight.discard(key)
 
 async def monitor_automated_position(mode:str,symbol:str,current:float,account:dict|None=None):
@@ -298,7 +352,7 @@ async def monitor_automated_position(mode:str,symbol:str,current:float,account:d
         current=float(latest.iloc[-1].close)
         prices[symbol]=current
     except Exception:
-        halt_automated_trading(f'{mode} live price unavailable while monitoring {symbol}; automation stopped safely.')
+        halt_automated_trading(f'{mode} live price unavailable while monitoring {symbol}; automation stopped safely.',mode)
         return
     position=next((p for p in (account or {}).get('positions',[]) if p.get('symbol')==symbol and p.get('side')==managed[symbol].get('side')),None)
     if not position:
@@ -312,15 +366,16 @@ async def monitor_automated_position(mode:str,symbol:str,current:float,account:d
     triggered=(side=='LONG' and (current<=stop or current>=target)) or (side=='SHORT' and (current>=stop or current<=target))
     if not triggered:
         if not has_stop or not has_target:
-            halt_automated_trading(f'{mode} protection missing for {symbol}; automation stopped. Check BingX TP/SL before restarting.')
+            halt_automated_trading(f'{mode} protection missing for {symbol}; automation stopped. Check BingX TP/SL before restarting.',mode)
         return
     client=environment_client(mode)
     position_id=position.get('positionId')
     if not position_id:
-        halt_automated_trading(f'{mode} position ID unavailable for {symbol}; automation stopped for manual reconciliation.')
+        halt_automated_trading(f'{mode} position ID unavailable for {symbol}; automation stopped for manual reconciliation.',mode)
         return
     try:
-        close_result=await client.close_position(str(position_id))
+        async with exchange_order_lock:
+            close_result=await client.close_position(str(position_id))
         if not isinstance(close_result,dict) or not (close_result.get('orderId') or close_result.get('positionId')):
             raise BingXAPIError(f'{mode} TP/SL exit was not confirmed by BingX')
         exchange_cache.pop(mode,None)
@@ -334,67 +389,76 @@ async def monitor_automated_position(mode:str,symbol:str,current:float,account:d
             if not any(p.get('symbol')==symbol and p.get('side')==side for p in refreshed['positions']):
                 managed.pop(symbol,None);write_trading_setting(f'{mode.lower()}_bot_positions',managed);return
         except Exception:pass
-        halt_automated_trading(f'{mode} TP/SL exit for {symbol} could not be confirmed; automation stopped. Check BingX immediately.')
+        halt_automated_trading(f'{mode} TP/SL exit for {symbol} could not be confirmed; automation stopped. Check BingX immediately.',mode)
         raise
 
-async def cycle():
-    base_url=market_base()
-    ext_mode=state['mode'] if state['mode'] in {'DEMO','LIVE'} else None
+async def cycle(active_mode:str|None=None,allow_trading:bool=True):
+    active_mode=active_mode or state['mode']
+    base_url=market_base(active_mode)
+    ext_mode=active_mode if active_mode in {'DEMO','LIVE'} else None
     ext_account=None
-    if state['running'] and ext_mode:
+    bot_active=allow_trading and state['running'] and state.get('bot_environment')==active_mode and state['mode']==active_mode
+    if bot_active and ext_mode:
         try: ext_account=await exchange_snapshot(ext_mode,force=True)
         except Exception as exc:
-            halt_automated_trading(f'{ext_mode} account sync failed; automation stopped before opening more positions.')
+            halt_automated_trading(f'{ext_mode} account sync failed; automation stopped before opening more positions.',ext_mode)
             if isinstance(exc,(HTTPException,BingXAPIError)):
                 state['errors'].append(exc.detail if isinstance(exc,HTTPException) else str(exc))
     for symbol in SYMBOLS:
+        if allow_trading and not state['running']:break
         try:
             df_1h,df_15m,df_5m=await asyncio.gather(fetch_klines(symbol,'1h',300,base_url),fetch_klines(symbol,'15m',300,base_url),fetch_klines(symbol,'5m',500,base_url))
             market_cache[symbol]=df_5m
             signal=analyze_smc(df_1h,df_15m,df_5m,settings.min_signal_score,risk['risk_reward']); state['signals'][symbol]=signal
             if signal.get('price'): prices[symbol]=signal['price']
-            if state['running'] and ext_mode and ext_account and signal.get('price'):
+            if bot_active and state['running'] and state.get('bot_environment')==active_mode and ext_mode and ext_account and signal.get('price'):
                 await monitor_automated_position(ext_mode,symbol,float(signal['price']),ext_account)
-            if state['mode']=='PAPER' and len(df_5m)>=2:
+            if active_mode=='PAPER' and len(df_5m)>=2:
                 closed=df_5m.iloc[-2]; broker.mark(symbol,float(closed.high),float(closed.low),float(closed.close))
-            if state['running'] and state['mode'] in {'PAPER','DEMO','LIVE'} and signal.get('signal') in ('LONG','SHORT'):
-                entry_key=f"{state['mode']}:{symbol}"
+            if allow_trading and state['running'] and state.get('bot_environment')==active_mode and state['mode']==active_mode and signal.get('signal') in ('LONG','SHORT'):
+                entry_key=f"{active_mode}:{symbol}"
                 candle_key=signal.get('candle_time')
                 if candle_key and last_entry_candle.get(entry_key)!=candle_key:
-                    if state['mode']=='PAPER':
-                        opened=broker.open(symbol,signal['signal'],signal['price'],signal['atr'],signal.get('reason'),signal.get('stop_loss'))
+                    if active_mode=='PAPER':
+                        opened=broker.open(symbol,signal['signal'],signal['price'],signal['atr'],signal.get('reason'),signal.get('stop_loss')) if storage.reserve_strategy_entry(active_mode,symbol,candle_key) else None
                     else:
-                        opened=await execute_strategy_order(symbol,signal,state['mode'],candle_key,ext_account)
+                        opened=await execute_strategy_order(symbol,signal,active_mode,candle_key,ext_account,require_running=True)
                     if opened:
                         if ext_mode:ext_account=await exchange_snapshot(ext_mode)
                         last_entry_candle[entry_key]=candle_key
-                        storage.set_setting(f"last_entry_{state['mode']}_{symbol}",candle_key)
+                        storage.set_setting(f"last_entry_{active_mode}_{symbol}",candle_key)
         except Exception as exc:
             detail=exc.detail if isinstance(exc,HTTPException) else str(exc) if isinstance(exc,BingXAPIError) else f"Unexpected {type(exc).__name__}; details suppressed."
             state['errors'].append(f"{symbol}: {detail}"); state['errors']=state['errors'][-40:]
     state['last_cycle']=datetime.now(timezone.utc).isoformat()
-    if state['mode']=='PAPER': storage.save_equity(broker.balance,broker.equity(prices),broker.unrealized(prices))
+    if active_mode=='PAPER': storage.save_equity(broker.balance,broker.equity(prices),broker.unrealized(prices))
     await broadcast()
 
-async def runner():
-    while True:
+async def runner(mode:str):
+    while state['running'] and state.get('bot_environment')==mode and state['mode']==mode:
         try:
-            await cycle()
+            async with cycle_lock:
+                if not (state['running'] and state.get('bot_environment')==mode and state['mode']==mode):break
+                await cycle(mode)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             detail=exc.detail if isinstance(exc,HTTPException) else str(exc) if isinstance(exc,BingXAPIError) else f"Unexpected {type(exc).__name__}; details suppressed."
-            state['errors'].append(f"Bot cycle: {detail}")
+            message=f"Bot cycle: {detail}"
+            state['errors'].append(message)
             state['errors']=state['errors'][-40:]
+            halt_automated_trading(message,mode)
             try: await broadcast()
             except Exception: pass
-        await asyncio.sleep(max(15,settings.poll_seconds))
+            break
+        try:await asyncio.wait_for(bot_stop_event.wait(),timeout=max(15,settings.poll_seconds))
+        except asyncio.TimeoutError:pass
 
 @asynccontextmanager
 async def lifespan(app:FastAPI):
     storage.init_db()
     saved_environment=storage.get_setting('trading_environment','PAPER')
-    state['mode']=saved_environment if saved_environment in {'PAPER','DEMO'} else 'PAPER'
+    state['mode']=saved_environment if saved_environment in BOT_ENVIRONMENTS else 'PAPER'
     # One-time migration: raise legacy 1/2-position defaults to five without
     # overwriting a user's later, intentional risk-control adjustment.
     if not storage.get_setting('max_open_positions_v5_migrated', False):
@@ -413,13 +477,47 @@ async def lifespan(app:FastAPI):
         last_entry_candle[f'PAPER:{symbol}']=storage.get_setting(f'last_entry_PAPER_{symbol}',storage.get_setting('last_entry_'+symbol,None))
         last_entry_candle[f'DEMO:{symbol}']=storage.get_setting(f'last_entry_DEMO_{symbol}',None)
         last_entry_candle[f'LIVE:{symbol}']=storage.get_setting(f'last_entry_LIVE_{symbol}',None)
-    global bot_task
-    saved_bot_running=bool(storage.get_setting('bot_running', False))
-    state['running']=saved_bot_running and state['mode']=='PAPER'
-    if saved_bot_running and state['mode']!='PAPER': storage.set_setting('bot_running',False)
-    bot_task=asyncio.create_task(runner()) if state['running'] else None
+    global bot_task,bot_stop_event
+    saved_runtime=storage.get_setting('bot_runtime',None)
+    if isinstance(saved_runtime,dict):
+        state['bot_states']=_normalise_bot_states(saved_runtime.get('states'))
+        resume_mode=saved_runtime.get('active_environment')
+        running_modes=[mode for mode in BOT_ENVIRONMENTS if state['bot_states'][mode]['status']=='RUNNING']
+        if resume_mode not in BOT_ENVIRONMENTS or running_modes!=[resume_mode]:
+            for mode in running_modes:
+                state['bot_states'][mode]={"status":"ERROR","error":"Saved bot state was inconsistent; automation stayed stopped. Explicitly stop and restart the selected environment."}
+            resume_mode=None
+            storage.set_setting('bot_runtime',{"states":state['bot_states'],"active_environment":None})
+    else:
+        state['bot_states']={mode:{"status":"STOPPED","error":None} for mode in BOT_ENVIRONMENTS}
+        legacy_running=bool(storage.get_setting('bot_running',False))
+        resume_mode=None
+        if legacy_running:
+            state['bot_states'][state['mode']]={"status":"ERROR","error":"Previous bot environment could not be verified safely after upgrade; stop and explicitly restart the selected bot."}
+            storage.set_setting('bot_runtime',{"states":state['bot_states'],"active_environment":None})
+    bot_task=None;state['running']=False;state['bot_environment']=None
+    if resume_mode in BOT_ENVIRONMENTS and state['bot_states'][resume_mode]['status']=='RUNNING':
+        if resume_mode!=state['mode']:
+            set_bot_status(resume_mode,'ERROR','Saved bot environment did not match the selected environment; automation stayed stopped.')
+        elif resume_mode=='DEMO' and (not vst.configured or not settings.enable_vst_orders):
+            set_bot_status(resume_mode,'ERROR','Demo credentials or the VST order gate are unavailable; automation stayed stopped.')
+        elif resume_mode=='LIVE' and (not live.configured or not settings.enable_live_trading):
+            set_bot_status(resume_mode,'ERROR','Live credentials or the Live order gate are unavailable; automation stayed stopped.')
+        else:
+            try:
+                if resume_mode in {'DEMO','LIVE'}:
+                    account=await exchange_snapshot(resume_mode,force=True)
+                    if account['equity']<=0 or account['available_margin']<=0:
+                        raise RuntimeError('Positive exchange equity and available margin are required to resume.')
+                    if exchange_trades_today(account)>=min(int(risk['max_trades_per_day']),LIVE_DAILY_TRADE_LIMIT):
+                        raise RuntimeError('The daily trade limit has been reached; automation stayed stopped.')
+                state['running']=True;state['bot_environment']=resume_mode;state['safety_halt']=False
+                bot_stop_event=asyncio.Event()
+                bot_task=asyncio.create_task(runner(resume_mode))
+            except Exception:
+                set_bot_status(resume_mode,'ERROR','Startup checks failed; automation stayed stopped. Review the selected account and risk limits before restarting.')
     yield
-    if bot_task and not bot_task.done(): bot_task.cancel()
+    bot_stop_event.set()
     if bot_task:
         try: await bot_task
         except asyncio.CancelledError: pass
@@ -502,16 +600,17 @@ class RiskUpdate(BaseModel):
     risk_reward:float|None=Field(None,gt=0.5,le=5)
     taker_fee_rate:float|None=Field(None,ge=0,le=0.01)
 class VSTOrder(BaseModel):
-    symbol:str
-    side:str
+    symbol:str=Field(pattern=r'^[A-Z0-9]+-[A-Z0-9]+$')
+    side:Literal['LONG','SHORT']
     quantity:float=Field(gt=0,allow_inf_nan=False)
     stop_loss:float=Field(gt=0,allow_inf_nan=False)
     take_profit:float=Field(gt=0,allow_inf_nan=False)
     confirm_demo_order:bool=False
+    client_order_id:str|None=Field(None,min_length=1,max_length=40,pattern=r'^[A-Za-z0-9_-]+$')
 
 class LiveOrder(BaseModel):
-    symbol:str
-    side:str
+    symbol:str=Field(pattern=r'^[A-Z0-9]+-[A-Z0-9]+$')
+    side:Literal['LONG','SHORT']
     quantity:float=Field(gt=0,allow_inf_nan=False)
     stop_loss:float=Field(gt=0,allow_inf_nan=False)
     take_profit:float=Field(gt=0,allow_inf_nan=False)
@@ -569,25 +668,28 @@ def exchange_trades_today(account:dict)->int:
 async def environment_status():
     return {'active':state['mode'],'paper_available':True,'demo_configured':vst.configured,
             'live_configured':live.configured,'live_enabled':settings.enable_live_trading,
-            'live_warning':'Real funds are at risk in Live Trading.'}
+            'live_warning':'Real funds are at risk in Live Trading.','bot_states':_normalise_bot_states(state.get('bot_states')),
+            'bot_environment':state.get('bot_environment')}
 
 @app.post('/api/environment/switch')
 async def switch_environment(body:EnvironmentSwitch):
-    selected=body.environment
-    if state['running']: raise HTTPException(409,'Stop the paper bot before switching trading environments')
-    if selected=='LIVE':
-        if not body.confirm_live: raise HTTPException(400,'Explicit confirmation is required before switching to Live Trading')
-        if not live.configured: raise HTTPException(503,'Separate BingX live credentials are not configured')
-        if not settings.enable_live_trading: raise HTTPException(403,'Live Trading is disabled by the backend configuration')
-    if selected=='DEMO' and not vst.configured: raise HTTPException(503,'BingX Demo credentials are not configured')
-    if selected in {'DEMO','LIVE'}:
-        await exchange_snapshot(selected,force=True)
-    state['mode']=selected
-    prices.clear(); market_cache.clear(); state['signals'].clear(); exchange_cache.clear()
-    if selected!='LIVE': write_trading_setting('trading_environment',selected)
-    else: write_trading_setting('trading_environment','PAPER')
-    await broadcast()
-    return {'active':selected,'paper_trading_preserved':True}
+    async with bot_control_lock,environment_action_lock:
+        if state['running']: raise HTTPException(409,'Stop the active environment bot before switching trading environments')
+        async with cycle_lock:
+            if state['running']: raise HTTPException(409,'Stop the active environment bot before switching trading environments')
+            selected=body.environment
+            if selected=='LIVE':
+                if not body.confirm_live: raise HTTPException(400,'Explicit confirmation is required before switching to Live Trading')
+                if not live.configured: raise HTTPException(503,'Separate BingX live credentials are not configured')
+                if not settings.enable_live_trading: raise HTTPException(403,'Live Trading is disabled by the backend configuration')
+            if selected=='DEMO' and not vst.configured: raise HTTPException(503,'BingX Demo credentials are not configured')
+            if selected in {'DEMO','LIVE'}:
+                await exchange_snapshot(selected,force=True)
+            state['mode']=selected
+            prices.clear(); market_cache.clear(); state['signals'].clear(); exchange_cache.clear()
+            write_trading_setting('trading_environment',selected)
+            await broadcast()
+            return {'active':selected,'paper_trading_preserved':True,'bot_states':_normalise_bot_states(state.get('bot_states'))}
 
 @app.get('/api/health')
 async def health(): return {"ok":True,"mode":state['mode'],"vst_configured":vst.configured,"live_trading":"enabled" if state['mode']=='LIVE' else "inactive"}
@@ -631,40 +733,57 @@ async def market_detail(symbol:str):
 
 @app.post('/api/bot/start')
 async def start_bot(body:BotStart):
-    if state['mode']=='DEMO' and not settings.enable_vst_orders: raise HTTPException(403,'Demo bot orders are disabled by backend configuration')
-    if state['mode']=='LIVE':
-        if not settings.enable_live_trading: raise HTTPException(403,'Live Trading is disabled by backend configuration')
-        if not body.confirm_live_bot: raise HTTPException(400,'Confirm live bot automation before starting')
-    if state['mode'] in {'DEMO','LIVE'}:
-        account=await exchange_snapshot(state['mode'],force=True)
-        if account['equity']<=0 or account['available_margin']<=0:
-            raise HTTPException(403,f"{state['mode']} automated trading requires positive BingX equity and available margin")
-        if exchange_trades_today(account)>=min(int(risk['max_trades_per_day']),LIVE_DAILY_TRADE_LIMIT):
-            raise HTTPException(403,f"{state['mode']} daily trade limit reached")
-    state['safety_halt']=False
-    if not state['running']:
-        state['running']=True
-        write_trading_setting('bot_running', True)
-    global bot_task
-    if bot_task is None or bot_task.done():
-        bot_task=asyncio.create_task(runner())
-    risk_state=await get_risk()
-    return {"running":True,"mode":state['mode'],"trades_today":risk_state['trades_today'],"max_trades_per_day":risk_state['max_trades_per_day']}
+    async with bot_control_lock:
+        selected=state['mode']
+        if state['running']:
+            if state.get('bot_environment')==selected:
+                return {**bot_status_payload(),"mode":selected}
+            raise HTTPException(409,'A bot is already running in a different environment')
+        record=_normalise_bot_states(state.get('bot_states'))[selected]
+        if record['status']=='ERROR':
+            raise HTTPException(409,'Stop the bot to acknowledge the safety error before restarting it')
+        if selected=='DEMO':
+            if not vst.configured:raise HTTPException(503,'BingX Demo credentials are not configured')
+            if not settings.enable_vst_orders: raise HTTPException(403,'Demo bot orders are disabled by backend configuration')
+        if selected=='LIVE':
+            if not live.configured:raise HTTPException(503,'Separate BingX live credentials are not configured')
+            if not settings.enable_live_trading: raise HTTPException(403,'Live Trading is disabled by the backend configuration')
+            if not body.confirm_live_bot: raise HTTPException(400,'Confirm live bot automation before starting')
+        if selected in {'DEMO','LIVE'}:
+            account=await exchange_snapshot(selected,force=True)
+            if account['equity']<=0 or account['available_margin']<=0:
+                raise HTTPException(403,f"{selected} automated trading requires positive BingX equity and available margin")
+            if exchange_trades_today(account)>=min(int(risk['max_trades_per_day']),LIVE_DAILY_TRADE_LIMIT):
+                raise HTTPException(403,f"{selected} daily trade limit reached")
+        set_bot_status(selected,'RUNNING')
+        if not state['running']:raise HTTPException(503,'Trading state could not be persisted; the bot did not start')
+        state['safety_halt']=False
+        global bot_task,bot_task_environment,bot_stop_event
+        if bot_task is None or bot_task.done():
+            bot_task_environment=selected
+            bot_stop_event=asyncio.Event()
+            bot_task=asyncio.create_task(runner(selected))
+        risk_state=await get_risk()
+        return {**bot_status_payload(),"mode":selected,"trades_today":risk_state['trades_today'],"max_trades_per_day":risk_state['max_trades_per_day']}
 @app.post('/api/bot/stop')
 async def stop_bot():
-    state['running']=False
-    write_trading_setting('bot_running', False)
-    global bot_task
-    if bot_task and not bot_task.done():
-        bot_task.cancel()
-        try: await bot_task
-        except asyncio.CancelledError: pass
-    bot_task=None
-    await broadcast()
-    risk_state=await get_risk()
-    return {"running":False,"mode":state['mode'],"trades_today":risk_state['trades_today'],"max_trades_per_day":risk_state['max_trades_per_day']}
+    async with bot_control_lock:
+        selected=state.get('bot_environment') or state['mode']
+        set_bot_status(selected,'STOPPED')
+        global bot_task,bot_task_environment
+        bot_stop_event.set()
+        if bot_task and not bot_task.done():
+            try: await bot_task
+            except asyncio.CancelledError: pass
+        bot_task=None;bot_task_environment=None
+        await broadcast()
+        risk_state=await get_risk()
+        return {**bot_status_payload(),"mode":selected,"trades_today":risk_state['trades_today'],"max_trades_per_day":risk_state['max_trades_per_day']}
 @app.post('/api/bot/scan')
-async def scan_now(): await cycle(); return await snapshot()
+async def scan_now():
+    async with environment_action_lock,cycle_lock:
+        await cycle(state['mode'],allow_trading=False)
+        return await snapshot()
 @app.get('/api/positions')
 async def positions():
     return (await exchange_snapshot(state['mode']))['positions'] if state['mode'] in {'DEMO','LIVE'} else [p.__dict__ for p in broker.positions]
@@ -709,6 +828,7 @@ async def backtest(symbol:str,limit:int=1000):
 @app.get('/api/vst/status')
 async def vst_status():
     return {"configured":vst.configured,"environment":"VST TESTNET","orders_enabled":settings.enable_vst_orders,
+            "vst_api_base":vst.base_url,"live_api_base":live.base_url,
             "live_credentials_configured":live.configured,"live_enabled":settings.enable_live_trading,
             "live_trading_enabled":state['mode']=='LIVE',
             "live_trading_supported":True,"paper_trading_enabled":True}
@@ -731,6 +851,10 @@ async def vst_market(symbol:str|None=None):
     return {key:value for key,value in prices.items() if symbol is None or key==symbol}
 @app.post('/api/vst/order')
 async def vst_order(body:VSTOrder):
+    async with environment_action_lock,exchange_order_lock:
+        return await _vst_order_locked(body)
+
+async def _vst_order_locked(body:VSTOrder):
     if state['mode']!='DEMO': raise HTTPException(409,'Select Demo Trading before placing demo orders')
     if not settings.enable_vst_orders: raise HTTPException(403,'VST order placement is disabled. Set ENABLE_VST_ORDERS=true in backend/.env to explicitly enable simulated orders.')
     if not body.confirm_demo_order: raise HTTPException(400,'Explicit demo-order confirmation is required')
@@ -748,9 +872,10 @@ async def vst_order(body:VSTOrder):
     try:
         account=await exchange_snapshot('DEMO',force=True)
         external_risk_guard('DEMO',account,current,body)
-        client_order_id=f"qpd{hashlib.sha256(f'{body.symbol}:{body.side}:{datetime.now(timezone.utc).timestamp()}'.encode()).hexdigest()[:28]}"
-        await vst.test_market_order(body.symbol,'BUY' if body.side=='LONG' else 'SELL',body.side,body.quantity,body.stop_loss,body.take_profit,client_order_id)
-        result=await vst.place_market_order(body.symbol,'BUY' if body.side=='LONG' else 'SELL',body.side,body.quantity,body.stop_loss,body.take_profit,risk['leverage'],client_order_id=client_order_id)
+        client_order_id=body.client_order_id or f"qpd{hashlib.sha256(f'{body.symbol}:{body.side}:{datetime.now(timezone.utc).timestamp()}'.encode()).hexdigest()[:28]}"
+        await vst.test_market_order(body.symbol,'BUY' if body.side=='LONG' else 'SELL',body.side,body.quantity,body.stop_loss,body.take_profit,client_order_id,reference_price=current)
+        if not storage.reserve_exchange_order('DEMO',client_order_id):raise HTTPException(409,'This Demo order identifier was already submitted or is awaiting reconciliation')
+        result=await vst.place_market_order(body.symbol,'BUY' if body.side=='LONG' else 'SELL',body.side,body.quantity,body.stop_loss,body.take_profit,risk['leverage'],client_order_id=client_order_id,reference_price=current)
         confirmed,_=await confirm_external_order('DEMO',vst,body.symbol,body.side,result,client_order_id)
         exchange_cache.pop('DEMO',None)
         return {"accepted":True,"confirmed":True,"environment":"VST TESTNET","result":confirmed}
@@ -766,6 +891,10 @@ async def live_test():
 
 @app.post('/api/live/order')
 async def live_order(body:LiveOrder):
+    async with environment_action_lock,exchange_order_lock:
+        return await _live_order_locked(body)
+
+async def _live_order_locked(body:LiveOrder):
     if state['mode']!='LIVE': raise HTTPException(409,'Select Live Trading before placing live orders')
     if not settings.enable_live_trading: raise HTTPException(403,'Live Trading is disabled by the backend configuration')
     if not body.confirm_live_order: raise HTTPException(400,'Explicit confirmation is required for every live order')
@@ -786,9 +915,10 @@ async def live_order(body:LiveOrder):
         if not isinstance(pending,list):pending=[]
         if client_order_id in pending or any(str(o.get('clientOrderId',''))==client_order_id for o in account.get('orders',[]) if isinstance(o,dict)):
             raise HTTPException(409,'This Live order identifier was already submitted or is awaiting reconciliation')
-        await live.test_market_order(body.symbol,'BUY' if body.side=='LONG' else 'SELL',body.side,body.quantity,body.stop_loss,body.take_profit,client_order_id)
+        await live.test_market_order(body.symbol,'BUY' if body.side=='LONG' else 'SELL',body.side,body.quantity,body.stop_loss,body.take_profit,client_order_id,reference_price=current)
+        if not storage.reserve_exchange_order('LIVE',client_order_id):raise HTTPException(409,'This Live order identifier was already submitted or is awaiting reconciliation')
         pending.append(client_order_id);write_trading_setting('live_pending_client_orders',pending[-100:])
-        result=await live.place_market_order(body.symbol,'BUY' if body.side=='LONG' else 'SELL',body.side,body.quantity,body.stop_loss,body.take_profit,risk['leverage'],client_order_id=client_order_id)
+        result=await live.place_market_order(body.symbol,'BUY' if body.side=='LONG' else 'SELL',body.side,body.quantity,body.stop_loss,body.take_profit,risk['leverage'],client_order_id=client_order_id,reference_price=current)
         confirmed,_=await confirm_external_order('LIVE',live,body.symbol,body.side,result,client_order_id)
         pending.remove(client_order_id);write_trading_setting('live_pending_client_orders',pending)
         exchange_cache.pop('LIVE',None)

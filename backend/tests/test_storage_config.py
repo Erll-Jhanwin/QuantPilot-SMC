@@ -12,6 +12,20 @@ def test_resolve_backend_prefers_monkeypatched_db_path(tmp_path, monkeypatch):
     assert resolved == target
 
 
+def test_persistent_order_claims_are_atomic_and_environment_scoped(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "DB_PATH", str(tmp_path / "claims.db"))
+    storage.init_db()
+
+    assert storage.reserve_strategy_entry("DEMO", "BTC-USDT", "candle-1") is True
+    assert storage.reserve_strategy_entry("DEMO", "BTC-USDT", "candle-1") is False
+    assert storage.reserve_strategy_entry("LIVE", "BTC-USDT", "candle-1") is True
+    assert storage.reserve_strategy_entry("DEMO", "ETH-USDT", "candle-1") is True
+
+    assert storage.reserve_exchange_order("DEMO", "same-order-id") is True
+    assert storage.reserve_exchange_order("DEMO", "same-order-id") is False
+    assert storage.reserve_exchange_order("LIVE", "same-order-id") is True
+
+
 def test_resolve_backend_normalizes_postgres_schemes(monkeypatch):
     monkeypatch.setattr(storage, "DB_PATH", storage._INITIAL_DB_PATH)
     monkeypatch.setattr(storage, "DATABASE_URL", "postgres://user:pass@aws-1-ap-southeast-1.pooler.supabase.com:5432/postgres")

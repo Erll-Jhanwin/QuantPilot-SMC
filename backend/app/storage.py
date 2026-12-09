@@ -213,6 +213,14 @@ def init_db() -> None:
                     payload TEXT NOT NULL
                 )"""
             )
+            cur.execute("""CREATE TABLE IF NOT EXISTS strategy_entry_claims (
+                environment TEXT NOT NULL, symbol TEXT NOT NULL, candle_key TEXT NOT NULL,
+                created_at DOUBLE PRECISION NOT NULL,
+                PRIMARY KEY (environment, symbol, candle_key))""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS exchange_order_claims (
+                environment TEXT NOT NULL, client_order_id TEXT NOT NULL,
+                created_at DOUBLE PRECISION NOT NULL,
+                PRIMARY KEY (environment, client_order_id))""")
         _run_pg(_init)
         return
 
@@ -225,6 +233,12 @@ def init_db() -> None:
         )
         c.execute("""CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)""")
         c.execute("""CREATE TABLE IF NOT EXISTS open_positions (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS strategy_entry_claims (
+            environment TEXT NOT NULL, symbol TEXT NOT NULL, candle_key TEXT NOT NULL,
+            created_at REAL NOT NULL, PRIMARY KEY (environment, symbol, candle_key))""")
+        c.execute("""CREATE TABLE IF NOT EXISTS exchange_order_claims (
+            environment TEXT NOT NULL, client_order_id TEXT NOT NULL,
+            created_at REAL NOT NULL, PRIMARY KEY (environment, client_order_id))""")
         c.execute("CREATE INDEX IF NOT EXISTS idx_trades_closed_at_id ON trades (closed_at DESC, id DESC)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_equity_snapshots_id_desc ON equity_snapshots (id DESC)")
     _run_sqlite(target, _init_sqlite)
@@ -330,6 +344,60 @@ def set_setting(key: str, value) -> None:
         return
 
     _run_sqlite(target, lambda c: c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (key, encoded)))
+
+
+def reserve_strategy_entry(environment: str, symbol: str, candle_key: str) -> bool:
+    """Atomically reserve one strategy entry per environment, symbol, and candle."""
+    import time
+
+    backend, target = _resolve_backend()
+    values = (environment, symbol, candle_key, time.time())
+    if backend == "postgres":
+        def _reserve(cur):
+            cur.execute(
+                """INSERT INTO strategy_entry_claims(environment,symbol,candle_key,created_at)
+                   VALUES(%s,%s,%s,%s) ON CONFLICT(environment,symbol,candle_key) DO NOTHING
+                   RETURNING environment""",
+                values,
+            )
+            return cur.fetchone() is not None
+        return _run_pg(_reserve)
+
+    def _reserve_sqlite(c):
+        cursor = c.execute(
+            """INSERT OR IGNORE INTO strategy_entry_claims(environment,symbol,candle_key,created_at)
+               VALUES(?,?,?,?)""",
+            values,
+        )
+        return cursor.rowcount == 1
+    return _run_sqlite(target, _reserve_sqlite)
+
+
+def reserve_exchange_order(environment: str, client_order_id: str) -> bool:
+    """Atomically prevent re-submitting an exchange client order ID."""
+    import time
+
+    backend, target = _resolve_backend()
+    values = (environment, client_order_id, time.time())
+    if backend == "postgres":
+        def _reserve(cur):
+            cur.execute(
+                """INSERT INTO exchange_order_claims(environment,client_order_id,created_at)
+                   VALUES(%s,%s,%s) ON CONFLICT(environment,client_order_id) DO NOTHING
+                   RETURNING client_order_id""",
+                values,
+            )
+            return cur.fetchone() is not None
+        return _run_pg(_reserve)
+
+    def _reserve_sqlite(c):
+        cursor = c.execute(
+            """INSERT OR IGNORE INTO exchange_order_claims(environment,client_order_id,created_at)
+               VALUES(?,?,?)""",
+            values,
+        )
+        return cursor.rowcount == 1
+    return _run_sqlite(target, _reserve_sqlite)
 
 
 def save_account(balance: float, realized_today: float, day) -> None:

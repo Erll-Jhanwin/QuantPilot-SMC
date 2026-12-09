@@ -102,6 +102,184 @@ def test_exchange_ip_whitelist_error_has_specific_actionable_message(monkeypatch
     assert "private exchange response" not in str(error.value)
 
 
+def test_109400_keeps_sanitized_exchange_message_and_blocks_identical_retries(monkeypatch):
+    calls = []
+
+    class FakeResponse:
+        status_code = 200
+        is_error = False
+
+        def json(self):
+            return {"code": 109400, "msg": "quantity precision mismatch apiKey=private-key signature=private-signature"}
+
+    class FakeClient:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_args): return False
+        async def request(self, *_args, **_kwargs):
+            calls.append(1)
+            return FakeResponse()
+
+    monkeypatch.setattr("app.vst.httpx.AsyncClient", lambda **_kwargs: FakeClient())
+    client = BingXClient("private-key", "private-signature", "https://open-api-vst.bingx.com", "BingX VST")
+    params = {
+        "symbol": "BTC-USDT", "side": "BUY", "positionSide": "BOTH", "type": "MARKET",
+        "quantity": "0.001", "clientOrderId": "safe-order-1",
+        "stopLoss": '{"type":"STOP_MARKET","stopPrice":90,"workingType":"MARK_PRICE"}',
+        "takeProfit": '{"type":"TAKE_PROFIT_MARKET","stopPrice":110,"workingType":"MARK_PRICE"}',
+    }
+    with pytest.raises(BingXAPIError, match="109400.*quantity precision mismatch") as first:
+        asyncio.run(client.request("POST", "/openApi/swap/v2/trade/order/test", params))
+    assert "private-key" not in str(first.value)
+    assert "private-signature" not in str(first.value)
+    with pytest.raises(BingXAPIError, match="blocked an identical order request"):
+        asyncio.run(client.request("POST", "/openApi/swap/v2/trade/order", {**params, "clientOrderId": "safe-order-2"}))
+    assert len(calls) == 1
+
+
+def test_order_validation_uses_contract_precision_and_one_way_mode_without_network():
+    class RulesClient(BingXClient):
+        def __init__(self):
+            super().__init__("test-key", "test-secret", "https://open-api-vst.bingx.com", "BingX VST")
+            self.sent = []
+        async def position_mode(self): return {"dualSidePosition": "false"}
+        async def contract_info(self, symbol):
+            assert symbol == "BTC-USDT"
+            return {"symbol": symbol, "status": 1, "apiStateOpen": "true", "quantityPrecision": 3, "pricePrecision": 2,
+                    "tradeMinQuantity": "0.001", "tradeMinUSDT": "5", "maxLongLeverage": 50, "maxShortLeverage": 50}
+        async def request(self, method, path, params=None):
+            self.sent.append((method, path, params))
+            return {"validated": True}
+
+    client = RulesClient()
+    result = asyncio.run(client.test_market_order("BTC-USDT", "BUY", "LONG", 0.0019, 90, 110,
+                                                  "safe-order-1", reference_price=100000))
+    assert result == {"validated": True}
+    assert client.sent[0][2]["positionSide"] == "BOTH"
+    assert client.sent[0][2]["quantity"] == "0.001"
+    assert isinstance(__import__("json").loads(client.sent[0][2]["stopLoss"])["stopPrice"], (int, float))
+
+
+def test_live_order_uses_authenticated_leverage_rules_before_setting_and_sending():
+    class RulesClient(BingXClient):
+        def __init__(self):
+            super().__init__("test-key", "test-secret", "https://open-api.bingx.com", "BingX live")
+            self.sent = []
+        async def position_mode(self): return {"dualSidePosition": False}
+        async def contract_info(self, symbol):
+            return {"symbol": symbol, "status": 1, "apiStateOpen": "true", "quantityPrecision": 3, "pricePrecision": 2,
+                    "tradeMinQuantity": "0.001", "tradeMinUSDT": "5"}
+        async def request(self, method, path, params=None):
+            self.sent.append((method, path, params))
+            if method == "GET": return {"symbol": "BTC-USDT", "maxLongLeverage": 25, "maxShortLeverage": 20}
+            return {"orderId": "mock-order"}
+
+    client = RulesClient()
+    result = asyncio.run(client.place_market_order("BTC-USDT", "BUY", "LONG", 0.12345, 900, 1100,
+                                                    leverage=5, client_order_id="safe-order", reference_price=1000))
+    assert result["orderId"] == "mock-order"
+    assert client.sent[0] == ("GET", "/openApi/swap/v2/trade/leverage", {"symbol": "BTC-USDT"})
+    assert client.sent[1][1] == "/openApi/swap/v2/trade/leverage"
+    assert client.sent[1][2] == {"symbol": "BTC-USDT", "side": "BOTH", "leverage": 5}
+    assert client.sent[2][1] == "/openApi/swap/v2/trade/order"
+    assert client.sent[2][2]["quantity"] == "0.123"
+    assert client.sent[2][2]["positionSide"] == "BOTH"
+
+
+@pytest.mark.parametrize("base_url,environment", [
+    ("https://open-api-vst.bingx.com", "BingX VST"),
+    ("https://open-api.bingx.com", "BingX live"),
+])
+def test_contract_rules_use_selected_environment_public_endpoint_without_credentials(monkeypatch, base_url, environment):
+    requests = []
+
+    class FakeResponse:
+        status_code = 200
+        is_error = False
+        def json(self):
+            return {"code": 0, "data": [{"symbol": "BTC-USDT", "status": 1, "quantityPrecision": 3,
+                    "pricePrecision": 1, "tradeMinQuantity": "0.001", "tradeMinUSDT": "5"}]}
+
+    class FakeClient:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_args): return False
+        async def get(self, url, **kwargs):
+            requests.append((url, kwargs))
+            return FakeResponse()
+
+    monkeypatch.setattr("app.vst.httpx.AsyncClient", lambda **_kwargs: FakeClient())
+    client = BingXClient("", "", base_url, environment)
+    spec = asyncio.run(client.contract_info("BTC-USDT"))
+    assert spec["quantityPrecision"] == 3
+    assert requests[0][0] == f"{base_url}/openApi/swap/v2/quote/contracts?symbol=BTC-USDT"
+    assert requests[0][1] == {}
+
+
+def test_order_validation_fails_closed_for_invalid_mode_quantity_and_minimum_notional():
+    class RulesClient(BingXClient):
+        async def position_mode(self): return {"dualSidePosition": "unknown"}
+        async def contract_info(self, symbol):
+            return {"symbol": symbol, "status": 1, "quantityPrecision": 3, "pricePrecision": 2, "tradeMinQuantity": "0.001",
+                    "tradeMinUSDT": "5", "maxLongLeverage": 50, "maxShortLeverage": 50}
+
+    client = RulesClient("test-key", "test-secret", "https://open-api-vst.bingx.com", "BingX VST")
+    with pytest.raises(BingXAPIError, match="position mode response was invalid"):
+        asyncio.run(client.test_market_order("BTC-USDT", "BUY", "LONG", 0.001, 90, 110, reference_price=100000))
+    with pytest.raises(BingXAPIError, match="order value must be at least 5 USDT"):
+        asyncio.run(client.validate_market_order("BTC-USDT", "BUY", "LONG", 0.001, 90, 110, reference_price=100))
+    with pytest.raises(BingXAPIError, match="uppercase BASE-QUOTE"):
+        asyncio.run(client.validate_market_order("BTCUSDT", "BUY", "LONG", 0.001, 90, 110, reference_price=100000))
+
+
+def test_live_and_vst_clients_cannot_be_misconfigured_to_cross_domains():
+    with pytest.raises(ValueError, match="official environment endpoint"):
+        BingXClient("live-key", "live-secret", "https://open-api-vst.bingx.com", "BingX live")
+
+
+@pytest.mark.parametrize("params,message", [
+    ({"symbol": "BTC-USDT", "side": "BUY", "positionSide": "BOTH", "type": "MARKET"}, "requires quantity"),
+    ({"symbol": "BTCUSDT", "side": "BUY", "positionSide": "BOTH", "type": "MARKET", "quantity": 1}, "uppercase BASE-QUOTE"),
+    ({"symbol": "BTC-USDT", "side": "BUY", "positionSide": "BOTH", "type": "STOP_MARKET", "quantity": 1}, "requires numeric stopPrice"),
+])
+def test_invalid_order_parameters_are_rejected_before_signing_or_network(params, message):
+    client = BingXClient("", "", "https://open-api-vst.bingx.com", "BingX VST")
+    with pytest.raises(BingXAPIError, match=message):
+        asyncio.run(client.request("POST", "/openApi/swap/v2/trade/order", params))
+
+
+@pytest.mark.parametrize("mode", ["DEMO", "LIVE"])
+def test_manual_exchange_order_pipeline_uses_only_selected_client_without_real_requests(monkeypatch, mode):
+    calls = {"vst": [], "live": []}
+    async def record(kind, operation, *args, **kwargs):
+        calls[kind].append((operation, args, kwargs))
+        return {"orderId": f"{kind}-order"}
+    for kind, client in (("vst", main.vst), ("live", main.live)):
+        monkeypatch.setattr(client, "test_market_order", lambda *args, _kind=kind, **kwargs: record(_kind, "test", *args, **kwargs))
+        monkeypatch.setattr(client, "place_market_order", lambda *args, _kind=kind, **kwargs: record(_kind, "place", *args, **kwargs))
+    monkeypatch.setitem(main.state, "mode", mode)
+    monkeypatch.setattr(main.settings, "enable_vst_orders", True)
+    monkeypatch.setattr(main.settings, "enable_live_trading", True)
+    monkeypatch.setattr(main, "fetch_klines", lambda *_args, **_kwargs: asyncio.sleep(0, result=__import__("pandas").DataFrame([{"close": 100.0}])))
+    monkeypatch.setattr(main, "exchange_snapshot", lambda *_args, **_kwargs: asyncio.sleep(0, result={"equity": 1000, "available_margin": 1000, "positions": [], "orders": [], "trades": [], "open_orders": []}))
+    monkeypatch.setattr(main, "external_risk_guard", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(main, "confirm_external_order", lambda _mode, _client, _symbol, _side, result, _client_id: asyncio.sleep(0, result=(result, {})))
+    monkeypatch.setattr(main.storage, "reserve_exchange_order", lambda *_args: True)
+    monkeypatch.setattr(main.storage, "get_setting", lambda _key, default=None: default)
+    monkeypatch.setattr(main.storage, "set_setting", lambda *_args, **_kwargs: None)
+    body_args = {"symbol": "BTC-USDT", "side": "LONG", "quantity": 0.01, "stop_loss": 90.0, "take_profit": 130.0}
+    if mode == "DEMO":
+        body = main.VSTOrder(**body_args, confirm_demo_order=True)
+        result = asyncio.run(main._vst_order_locked(body))
+        selected, other = "vst", "live"
+    else:
+        body = main.LiveOrder(**body_args, confirm_live_order=True)
+        result = asyncio.run(main._live_order_locked(body))
+        selected, other = "live", "vst"
+    assert result["confirmed"] is True
+    assert [call[0] for call in calls[selected]] == ["test", "place"]
+    assert calls[other] == []
+    assert calls[selected][0][1][2] == "LONG"
+
+
 def test_vst_order_schema_accepts_ticket_payload_and_rejects_empty_or_non_finite_prices():
     valid_payload = {
         "symbol": "BTC-USDT",
@@ -112,7 +290,7 @@ def test_vst_order_schema_accepts_ticket_payload_and_rejects_empty_or_non_finite
         "confirm_demo_order": True,
     }
     order = main.VSTOrder.model_validate(valid_payload)
-    assert order.model_dump() == valid_payload
+    assert order.model_dump() == {**valid_payload, "client_order_id": None}
 
     for field in ("quantity", "stop_loss", "take_profit"):
         for invalid in (0, float("nan"), float("inf")):
@@ -273,6 +451,7 @@ def test_strategy_order_uses_only_selected_exchange_client(monkeypatch, mode):
     monkeypatch.setattr(main, "fetch_klines", lambda *_args, **_kwargs: asyncio.sleep(0, result=__import__("pandas").DataFrame([{"close":100.0}])))
     monkeypatch.setattr(main.storage, "get_setting", lambda _key, default=None: default)
     monkeypatch.setattr(main.storage, "set_setting", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(main.storage, "reserve_strategy_entry", lambda *_args: True)
     monkeypatch.setitem(main.state, "safety_halt", False)
     assert asyncio.run(main.execute_strategy_order("BTC-USDT", {"signal":"LONG","atr":1.0,"stop_loss":99.0}, mode))
     assert len(client.orders) == 1
@@ -323,6 +502,7 @@ def test_strategy_order_halts_when_exchange_does_not_confirm_a_fill(monkeypatch)
     monkeypatch.setattr(main,"exchange_snapshot",lambda *_args,**_kwargs:asyncio.sleep(0,result={"equity":1000,"available_margin":1000,"positions":[],"orders":[],"trades":[],"open_orders":[]}))
     monkeypatch.setattr(main.storage,"get_setting",lambda _key,default=None:default)
     monkeypatch.setattr(main.storage,"set_setting",lambda *_args,**_kwargs:None)
+    monkeypatch.setattr(main.storage,"reserve_strategy_entry",lambda *_args:True)
     with pytest.raises(BingXAPIError,match="not confirmed filled"):
         asyncio.run(main.execute_strategy_order("BTC-USDT",{"signal":"LONG","atr":1,"stop_loss":99,"candle_time":"one-candle"},"DEMO"))
     assert main.state["safety_halt"] is True
@@ -342,6 +522,72 @@ def test_live_bot_start_requires_funded_exchange_account(monkeypatch):
     with pytest.raises(HTTPException,match="positive BingX equity and available margin") as error:
         asyncio.run(main.start_bot(main.BotStart(confirm_live_bot=True)))
     assert error.value.status_code==403
+
+
+def test_bot_start_stop_status_persists_and_environment_switch_is_blocked(monkeypatch):
+    async def idle_runner(_mode):
+        await main.bot_stop_event.wait()
+
+    async def fake_risk():
+        return {"trades_today": 0, "max_trades_per_day": 10}
+
+    monkeypatch.setitem(main.state, "mode", "PAPER")
+    monkeypatch.setitem(main.state, "running", False)
+    monkeypatch.setitem(main.state, "bot_environment", None)
+    monkeypatch.setitem(main.state, "bot_states", {mode: {"status": "STOPPED", "error": None} for mode in main.BOT_ENVIRONMENTS})
+    monkeypatch.setattr(main, "bot_task", None)
+    monkeypatch.setattr(main, "runner", idle_runner)
+    monkeypatch.setattr(main, "get_risk", fake_risk)
+    monkeypatch.setattr(main, "broadcast", lambda: asyncio.sleep(0))
+    monkeypatch.setattr(main.storage, "set_setting", lambda *_args, **_kwargs: None)
+
+    async def flow():
+        started = await main.start_bot(main.BotStart())
+        assert started["running"] is True
+        assert started["bot_environment"] == "PAPER"
+        assert started["bot_states"]["PAPER"]["status"] == "RUNNING"
+
+        with pytest.raises(HTTPException) as blocked:
+            await main.switch_environment(main.EnvironmentSwitch(environment="DEMO"))
+        assert blocked.value.status_code == 409
+
+        stopped = await main.stop_bot()
+        assert stopped["running"] is False
+        assert stopped["bot_status"] == "STOPPED"
+        assert stopped["bot_states"]["PAPER"]["status"] == "STOPPED"
+
+    asyncio.run(flow())
+
+
+def test_paper_cycle_opens_simulation_without_exchange_clients(monkeypatch):
+    import pandas as pd
+
+    opened = []
+    async def fake_broadcast():
+        return None
+    def forbidden_exchange_client(*_args, **_kwargs):
+        raise AssertionError("Paper mode must not select an exchange client")
+    frame = pd.DataFrame([
+        {"open":99.0,"high":101.0,"low":98.0,"close":100.0},
+        {"open":100.0,"high":102.0,"low":99.0,"close":101.0},
+    ])
+    monkeypatch.setattr(main, "SYMBOLS", ["BTC-USDT"])
+    monkeypatch.setitem(main.state, "mode", "PAPER")
+    monkeypatch.setitem(main.state, "running", True)
+    monkeypatch.setitem(main.state, "bot_environment", "PAPER")
+    monkeypatch.setattr(main, "fetch_klines", lambda *_args, **_kwargs: asyncio.sleep(0, result=frame))
+    monkeypatch.setattr(main, "analyze_smc", lambda *_args, **_kwargs: {"signal":"LONG","price":100.0,"atr":1.0,"candle_time":"paper-candle"})
+    monkeypatch.setattr(main, "environment_client", forbidden_exchange_client)
+    monkeypatch.setattr(main.broker, "open", lambda *args, **kwargs: opened.append((args, kwargs)) or {"id":1})
+    monkeypatch.setattr(main.broker, "mark", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(main.storage, "reserve_strategy_entry", lambda *_args: True)
+    monkeypatch.setattr(main.storage, "set_setting", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(main.storage, "save_equity", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(main, "broadcast", fake_broadcast)
+
+    asyncio.run(main.cycle("PAPER"))
+    assert len(opened) == 1
+    assert opened[0][0][:3] == ("BTC-USDT", "LONG", 100.0)
 
 
 def test_live_order_endpoint_fails_closed_without_live_enable(monkeypatch):

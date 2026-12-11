@@ -324,9 +324,10 @@ class BingXClient:
             raise BingXAPIError(f"{self.environment} {symbol} contract quantity or price rules are incomplete; order was not sent") from None
         if normalized <= 0 or normalized < minimum:
             raise BingXAPIError(f"{self.environment} {symbol} quantity must be at least {minimum} with {quantity_precision} decimal places; received {qty}")
-        # Round attached triggers toward entry so precision normalization cannot widen planned risk.
+        # Keep the stop toward entry to cap risk; round the target away from entry
+        # so exchange precision cannot reduce the configured reward ratio.
         stop_rounding = ROUND_UP if position_side == "LONG" else ROUND_DOWN
-        target_rounding = ROUND_DOWN if position_side == "LONG" else ROUND_UP
+        target_rounding = ROUND_UP if position_side == "LONG" else ROUND_DOWN
         normalized_stop = stop.quantize(price_quantum, rounding=stop_rounding)
         normalized_target = target.quantize(price_quantum, rounding=target_rounding)
         if reference_price is not None:
@@ -548,6 +549,11 @@ class BingXClient:
             raise BingXAPIError(f"{self.environment} order lookup requires an order identifier")
         return await self.request("GET", "/openApi/swap/v2/trade/order", params)
 
+    async def cancel_order(self, symbol: str, order_id: str | int):
+        if not re.fullmatch(r"[A-Z0-9]+-[A-Z0-9]+", symbol or ""):
+            raise BingXAPIError(f"{self.environment} symbol must use uppercase BASE-QUOTE format, such as BTC-USDT")
+        return await self.request("DELETE", "/openApi/swap/v2/trade/order", {"symbol": symbol, "orderId": str(order_id)})
+
     async def fill_history(self, start_ts: int, end_ts: int, currency: str = "USDT"):
         return await self.request("GET", "/openApi/swap/v2/trade/allFillOrders", {
             "tradingUnit": "COIN", "startTs": int(start_ts), "endTs": int(end_ts), "currency": currency,
@@ -563,6 +569,40 @@ class BingXClient:
 
     async def close_position(self, position_id: str):
         return await self.request("POST", "/openApi/swap/v1/trade/closePosition", {"positionId": str(position_id)})
+
+    async def place_protective_order(self, symbol: str, position_side: str, quantity, order_type: str, stop_price):
+        """Place one exchange-side reduce-only protection order for an existing position."""
+        if order_type not in {"STOP_MARKET", "TAKE_PROFIT_MARKET"}:
+            raise BingXAPIError(f"{self.environment} unsupported protective order type")
+        if position_side not in {"LONG", "SHORT", "BOTH"}:
+            raise BingXAPIError(f"{self.environment} position side is invalid")
+        mode = await self.position_mode()
+        raw_mode = mode.get("dualSidePosition") if isinstance(mode, dict) else None
+        if isinstance(raw_mode, bool): hedge = raw_mode
+        elif isinstance(raw_mode, str) and raw_mode.strip().lower() in {"true", "false"}: hedge = raw_mode.strip().lower() == "true"
+        else: raise BingXAPIError(f"{self.environment} position mode response was invalid; protection was not sent")
+        exchange_position_side = position_side if hedge else "BOTH"
+        contract = await self.contract_info(symbol)
+        try:
+            qty_precision = int(contract["quantityPrecision"])
+            price_precision = int(contract["pricePrecision"])
+            qty = Decimal(str(quantity)).quantize(Decimal(1).scaleb(-qty_precision), rounding=ROUND_DOWN)
+            round_up = position_side == "LONG"
+            trigger = Decimal(str(stop_price)).quantize(Decimal(1).scaleb(-price_precision), rounding=ROUND_UP if round_up else ROUND_DOWN)
+            minimum = Decimal(str(contract.get("tradeMinQuantity", "0") or "0"))
+        except (KeyError, TypeError, ValueError, InvalidOperation):
+            raise BingXAPIError(f"{self.environment} {symbol} contract rules are unavailable; protection was not sent") from None
+        if qty <= 0 or qty < minimum or trigger <= 0:
+            raise BingXAPIError(f"{self.environment} {symbol} protective quantity or trigger is invalid")
+        close_side = "SELL" if position_side == "LONG" else "BUY"
+        params = {"symbol": symbol, "side": close_side, "positionSide": exchange_position_side,
+            "type": order_type, "quantity": format(qty, "f"), "stopPrice": format(trigger, "f"),
+            "workingType": "MARK_PRICE"}
+        if hedge:
+            params["closePosition"] = "true"
+        else:
+            params["reduceOnly"] = "true"
+        return await self.request("POST", "/openApi/swap/v2/trade/order", params)
 
     async def place_market_order(self, symbol, side, position_side, quantity, stop_loss, take_profit, leverage=2, client_order_id=None, reference_price=None, before_submit=None):
         mode = await self.position_mode()

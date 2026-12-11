@@ -26,9 +26,12 @@ environment_action_lock=asyncio.Lock()
 cycle_lock=asyncio.Lock()
 exchange_order_lock=asyncio.Lock()
 LIVE_DAILY_TRADE_LIMIT=10
-AUTO_STOP_LOSS_USD=1.0
-AUTO_TAKE_PROFIT_USD=3.0
 risk={"risk_per_trade":settings.risk_per_trade,"max_open_positions":settings.max_open_positions,"daily_loss_limit":settings.daily_loss_limit,"leverage":settings.leverage,"sl_atr_multiplier":settings.sl_atr_multiplier,"risk_reward":settings.risk_reward,"taker_fee_rate":settings.taker_fee_rate,"max_trades_per_day":settings.max_trades_per_day,"min_signal_score":settings.min_signal_score}
+
+def audit_event(mode:str,category:str,message:str,symbol:str|None=None,details:dict|None=None):
+    try: storage.log_bot_event(mode,category,message,symbol,details)
+    except Exception as exc:
+        raise HTTPException(503,'Automation audit storage is unavailable; exchange action was blocked') from exc
 
 def _normalise_bot_states(value):
     states={mode:{"status":"STOPPED","error":None} for mode in BOT_ENVIRONMENTS}
@@ -289,6 +292,7 @@ async def snapshot():
                 market[symbol]=json.loads(enrich(frame).tail(120).to_json(orient='records'))
         risk_snapshot=await get_risk()
         return {**bot_status_payload(),'last_cycle':state['last_cycle'],'errors':state['errors'][-8:],'signals':state['signals'],
+                'automation_events':storage.get_bot_events(250),
                 'prices':prices,'balance':account['balance'],'equity':account['equity'],'unrealized_pnl':account['unrealized_pnl'],
                 'realized_pnl':account['realized_pnl'],'available_margin':account['available_margin'],'used_margin':account['used_margin'],
                 'balance_asset':account['asset'],'positions':account['positions'],'trades':account['trades'],'orders':account['orders'],
@@ -304,7 +308,7 @@ async def snapshot():
         if frame is not None and not frame.empty:
             enriched=enrich(frame).tail(120)
             market[symbol]=json.loads(enriched.to_json(orient='records'))
-    return {**bot_status_payload(),'last_cycle':state['last_cycle'],'errors':state['errors'][-8:],'signals':state['signals'],'prices':prices,'balance':broker.balance,'equity':equity,'unrealized_pnl':unrealized,'positions':[p.__dict__ for p in broker.positions],'trades':storage.get_trades(100),'equity_history':storage.get_equity(500),'market':market,'paper_mode':True,'mode':state['mode'],'risk':risk_snapshot,'symbols':SYMBOLS,'trades_today':broker.trades_today,'max_trades_per_day':settings.max_trades_per_day}
+    return {**bot_status_payload(),'last_cycle':state['last_cycle'],'errors':state['errors'][-8:],'automation_events':storage.get_bot_events(250),'signals':state['signals'],'prices':prices,'balance':broker.balance,'equity':equity,'unrealized_pnl':unrealized,'positions':[p.__dict__ for p in broker.positions],'trades':storage.get_trades(100),'equity_history':storage.get_equity(500),'market':market,'paper_mode':True,'mode':state['mode'],'risk':risk_snapshot,'symbols':SYMBOLS,'trades_today':broker.trades_today,'max_trades_per_day':settings.max_trades_per_day}
 async def broadcast():
     msg=await snapshot(); dead=[]
     for ws in list(clients):
@@ -317,6 +321,8 @@ def halt_automated_trading(message:str,mode:str|None=None):
     state['errors'].append(message)
     state['errors']=state['errors'][-40:]
     set_bot_status(selected,'ERROR',message)
+    try: storage.log_bot_event(selected,'SAFETY_HALT',message)
+    except Exception: pass
     bot_stop_event.set()
 
 def uncertain_orders(mode:str)->list[dict]:
@@ -371,7 +377,7 @@ def unwrap_exchange_order(value):
         current=nested
     return current if isinstance(current,dict) else None
 
-async def confirm_external_order(mode:str,client,symbol:str,side:str,result:dict,client_order_id:str|None=None)->tuple[dict,dict]:
+async def confirm_external_order(mode:str,client,symbol:str,side:str,result:dict,client_order_id:str|None=None,stop_loss:float|None=None,take_profit:float|None=None)->tuple[dict,dict]:
     submitted=unwrap_exchange_order(result)
     if submitted is None:raise BingXAPIError(f'{mode} returned no order confirmation')
     order_id=submitted.get('orderId') or submitted.get('orderID')
@@ -384,15 +390,24 @@ async def confirm_external_order(mode:str,client,symbol:str,side:str,result:dict
     status=str(confirmed.get('status','')).upper() if isinstance(confirmed,dict) else ''
     try:executed=float(confirmed.get('executedQty') or 0) if isinstance(confirmed,dict) else 0
     except (TypeError,ValueError):executed=0
+    if status in {'PARTIALLYFILLED','PARTIALLY_FILLED'}:
+        if not order_id:raise BingXAPIError(f'{mode} partially filled entry has no order ID; cancellation cannot be verified')
+        await client.cancel_order(symbol,order_id)
+        confirmed=unwrap_exchange_order(await client.order_details(symbol,order_id=order_id))
+        status=str((confirmed or {}).get('status','')).upper()
+        try:executed=float((confirmed or {}).get('executedQty') or 0)
+        except (TypeError,ValueError):executed=0
+        if status not in {'FILLED','CANCELLED','CANCELED','EXPIRED','REJECTED','FAILED'}:
+            raise BingXAPIError(f'{mode} partial entry remainder could not be confirmed cancelled')
     if status not in {'FILLED','PARTIALLYFILLED','PARTIALLY_FILLED'} or executed<=0:
-        raise BingXAPIError(f'{mode} order is not confirmed filled')
+        if not (status in {'CANCELLED','CANCELED'} and executed>0):
+            raise BingXAPIError(f'{mode} order is not confirmed filled')
     exchange_cache.pop(mode,None)
     account=await exchange_snapshot(mode,force=True)
     position=next((p for p in account['positions'] if p.get('symbol')==symbol and p.get('side')==side),None)
-    protection=[o for o in account.get('open_orders',[]) if isinstance(o,dict) and o.get('symbol')==symbol]
-    has_stop=any('STOP' in str(o.get('type','')).upper() for o in protection)
-    has_target=any('TAKE_PROFIT' in str(o.get('type','')).upper() for o in protection)
-    if not position or not has_stop or not has_target:
+    if not position:raise BingXAPIError(f'{mode} order fill was not reflected in the verified exchange positions')
+    has_stop,has_target=_position_protection_state(account,symbol,side,float(stop_loss or 0),float(take_profit or 0),position.get('quantity'))
+    if not has_stop or not has_target:
         raise BingXAPIError(f'{mode} fill or attached TP/SL could not be verified')
     return confirmed,account
 
@@ -405,7 +420,9 @@ async def _execute_strategy_order(symbol:str,signal:dict,mode:str,candle_key:str
     if side not in {'LONG','SHORT'}: return False
     candle_key=candle_key or signal.get('candle_time')
     entry_key=f'{mode}:{symbol}'
-    if candle_key and last_entry_candle.get(entry_key)==candle_key:return False
+    if candle_key and last_entry_candle.get(entry_key)==candle_key:
+        audit_event(mode,'DECISION','Entry skipped: this strategy candle was already claimed.',symbol,{'candle_time':candle_key})
+        return False
     frame=await fetch_klines(symbol,'1m',2,market_base(mode))
     if require_running and not (state['running'] and state.get('bot_environment')==mode and state['mode']==mode):return False
     current=float(frame.iloc[-1].close)
@@ -415,23 +432,42 @@ async def _execute_strategy_order(symbol:str,signal:dict,mode:str,candle_key:str
     account=await exchange_snapshot(mode,force=True)
     if not account.get('risk_data_verified',True):
         update_connection_status(mode,'RECOVERING','Daily trade activity is not verified; new entries are paused while risk data recovers.')
+        audit_event(mode,'DECISION','Entry paused: account and daily risk data are not fully verified.',symbol)
         return False
     if require_running and not (state['running'] and state.get('bot_environment')==mode and state['mode']==mode):return False
-    if any(p.get('symbol')==symbol for p in account['positions']): return False
+    if any(p.get('symbol')==symbol for p in account['positions']):
+        audit_event(mode,'DECISION','Entry skipped: BingX already reports a position for this symbol.',symbol)
+        return False
     if any(o.get('symbol')==symbol and str(o.get('type','')).upper()=='MARKET' for o in account.get('open_orders',[]) if isinstance(o,dict)):
+        audit_event(mode,'DECISION','Entry skipped: an unresolved market order already exists for this symbol.',symbol)
         return False
     margin_value=account.get('available_margin')
     available=min(float(account.get('equity') or 0),float(account.get('equity') or 0) if margin_value is None else float(margin_value or 0))
     max_quantity=available*risk['leverage']/current if available>0 else 0
+    risk_budget=float(account['equity'])*float(risk['risk_per_trade'])
     plan=build_position_plan(side,current,atr,account['equity'],signal.get('stop_loss'),
-        risk_budget=AUTO_STOP_LOSS_USD,target_profit_cash=AUTO_TAKE_PROFIT_USD,max_quantity=max_quantity)
-    if not plan or plan['expected_loss']>AUTO_STOP_LOSS_USD+0.01:
+        risk_budget=risk_budget,max_quantity=max_quantity)
+    if not plan or plan['expected_loss']>risk_budget+0.01:
+        audit_event(mode,'DECISION','Entry blocked: configured risk budget could not produce a valid position plan.',symbol,{'risk_budget':risk_budget})
         return False
-    if plan['expected_loss']<AUTO_STOP_LOSS_USD-0.05:
-        raise HTTPException(403,f'{mode} available equity or margin is insufficient to size the fixed $1 stop safely')
+    if plan['quantity']*current>available*float(risk['leverage'])+0.01:
+        audit_event(mode,'DECISION','Entry blocked: position size exceeds available margin and configured leverage.',symbol)
+        return False
     quantity=plan['quantity']; stop=plan['stop_loss']; target=plan['take_profit']
+    position_mode=await client.position_mode()
+    dual=position_mode.get('dualSidePosition') if isinstance(position_mode,dict) else None
+    if isinstance(dual,str):dual=dual.strip().lower()=='true' if dual.strip().lower() in {'true','false'} else None
+    if not isinstance(dual,bool):
+        audit_event(mode,'DECISION','Entry blocked: BingX position mode could not be verified.',symbol)
+        return False
+    quantity,stop,target=await client.validate_market_order(symbol,'BUY' if side=='LONG' else 'SELL',side if dual else 'BOTH',quantity,stop,target,current)
+    quantity=float(quantity);stop=float(stop);target=float(target)
     body=VSTOrder(symbol=symbol,side=side,quantity=quantity,stop_loss=stop,take_profit=target,confirm_demo_order=True) if mode=='DEMO' else LiveOrder(symbol=symbol,side=side,quantity=quantity,stop_loss=stop,take_profit=target,confirm_live_order=True)
-    external_risk_guard(mode,account,current,body)
+    try: external_risk_guard(mode,account,current,body)
+    except HTTPException as exc:
+        audit_event(mode,'DECISION',f'Entry blocked by risk control: {exc.detail}',symbol,
+            {'side':side,'quantity':quantity,'risk_amount':plan['expected_loss'],'risk_budget':risk_budget})
+        return False
     today_count=exchange_trades_today(account)
     if today_count>=min(int(risk['max_trades_per_day']),LIVE_DAILY_TRADE_LIMIT):
         raise HTTPException(403,f'{mode} daily trade limit reached')
@@ -444,23 +480,57 @@ async def _execute_strategy_order(symbol:str,signal:dict,mode:str,candle_key:str
     last_entry_candle[entry_key]=candle_key
     try:
         write_trading_setting(f'last_entry_{mode}_{symbol}',candle_key)
+        audit_event(mode,'DECISION','Entry approved after strategy, account-sync, concurrency, daily-limit, margin, and risk checks.',symbol,
+            {'side':side,'quantity':quantity,'entry_reference':current,'stop_loss':stop,'take_profit':target,
+             'risk_amount':plan['expected_loss'],'risk_budget':risk_budget,'risk_reward':risk['risk_reward'],'leverage':risk['leverage']})
         test_result=await client.test_market_order(symbol,'BUY' if side=='LONG' else 'SELL',side,quantity,stop,target,client_order_id,reference_price=current)
         if not isinstance(test_result,dict):raise BingXAPIError(f'{mode} order parameter test was not confirmed')
         if require_running and not (state['running'] and state.get('bot_environment')==mode and state['mode']==mode):return False
         result=await client.place_market_order(symbol,'BUY' if side=='LONG' else 'SELL',side,quantity,stop,target,
             risk['leverage'],client_order_id=client_order_id,reference_price=current,
             before_submit=lambda:register_uncertain_order(mode,symbol,side,client_order_id))
-        confirmed,verified=await confirm_external_order(mode,client,symbol,side,result,client_order_id)
+        audit_event(mode,'ENTRY_SUBMITTED','Exchange accepted the market order request; awaiting order and protection verification.',symbol,
+            {'client_order_id':client_order_id,'quantity':quantity,'stop_loss':stop,'take_profit':target})
+        confirmed,verified=await confirm_external_order(mode,client,symbol,side,result,client_order_id,stop,target)
         clear_uncertain_order(mode,client_order_id)
         order_id=confirmed.get('orderId') or confirmed.get('orderID') or client_order_id
         position=next((p for p in verified['positions'] if p.get('symbol')==symbol and p.get('side')==side),None)
         managed=read_trading_setting(f'{mode.lower()}_bot_positions',{})
         if not isinstance(managed,dict):managed={}
-        managed[symbol]={'side':side,'stop_loss':position.get('stop_loss') or stop,'take_profit':position.get('take_profit') or target,
+        managed[symbol]={'side':side,'stop_loss':stop,'take_profit':target,
             'client_order_id':client_order_id,'order_id':str(order_id),'opened_at':datetime.now(timezone.utc).isoformat()}
         write_trading_setting(f'{mode.lower()}_bot_positions',managed)
+        audit_event(mode,'ENTRY_FILLED','BingX fill and both exchange-side protective orders verified.',symbol,
+            {'order_id':str(order_id),'status':confirmed.get('status'),'executed_quantity':confirmed.get('executedQty'),
+             'stop_loss':managed[symbol]['stop_loss'],'take_profit':managed[symbol]['take_profit']})
         return True
     except Exception as exc:
+        try:
+            storage.log_bot_event(mode,'ORDER_RECONCILIATION',
+                'Entry order requires exchange reconciliation after an incomplete or failed response.',symbol,
+                {'client_order_id':client_order_id,'error':str(exc)[:250],
+                 'outcome_uncertain':any(item.get('client_order_id')==client_order_id for item in uncertain_orders(mode))})
+        except Exception: pass
+        # The market order may have filled even when its attached bracket or
+        # response was incomplete. Reconcile before leaving this path.
+        try:
+            recovered=await exchange_snapshot(mode,force=True)
+            filled_position=next((p for p in recovered.get('positions',[]) if p.get('symbol')==symbol and p.get('side')==side),None)
+            if filled_position:
+                recovered_managed={'side':side,'stop_loss':stop,'take_profit':target,
+                    'client_order_id':client_order_id,'order_id':client_order_id,
+                    'opened_at':datetime.now(timezone.utc).isoformat()}
+                if await ensure_exchange_protection(mode,filled_position,recovered_managed,recovered):
+                    current_managed=read_trading_setting(f'{mode.lower()}_bot_positions',{})
+                    if not isinstance(current_managed,dict):current_managed={}
+                    current_managed[symbol]=recovered_managed
+                    write_trading_setting(f'{mode.lower()}_bot_positions',current_managed)
+                    clear_uncertain_order(mode,client_order_id)
+                    audit_event(mode,'ENTRY_FILLED','BingX position reconciled; both exchange-side protections repaired and verified.',symbol,
+                        {'client_order_id':client_order_id,'stop_loss':stop,'take_profit':target})
+                    return True
+        except Exception:
+            pass
         if any(item.get('client_order_id')==client_order_id for item in uncertain_orders(mode)):
             update_connection_status(mode,'RECOVERING',f'{mode} order outcome for {symbol} is uncertain; reconciliation is required before new entries.')
         raise exc
@@ -475,30 +545,132 @@ async def execute_strategy_order(symbol:str,signal:dict,mode:str,candle_key:str|
             return await _execute_strategy_order(symbol,signal,mode,candle_key,account_snapshot,require_running)
     finally:in_flight.discard(key)
 
+def _position_protection_state(account:dict,symbol:str,side:str,stop:float,target:float,quantity:float|None=None)->tuple[bool,bool]:
+    orders=[o for o in account.get('open_orders',[]) if isinstance(o,dict) and o.get('symbol')==symbol
+        and str(o.get('positionSide') or 'BOTH').upper() in {side,'BOTH'}
+        and str(o.get('status','')).upper() in {'NEW','PENDING','ACCEPTED','PARTIALLYFILLED'}]
+    def matches(order,kind,expected):
+        if kind not in str(order.get('type','')).upper():return False
+        try:
+            trigger=float(order.get('stopPrice') or order.get('triggerPrice') or order.get('price') or 0)
+            if not trigger>0 or abs(trigger-expected)>max(abs(expected)*1e-8,1e-8):return False
+            if quantity is not None and str(order.get('closePosition','')).lower() not in {'true','1'}:
+                order_qty=order.get('origQty') or order.get('quantity')
+                if order_qty is not None and float(order_qty)+1e-12<float(quantity):return False
+            return True
+        except (TypeError,ValueError):return False
+    return (any(matches(o,'STOP',stop) for o in orders),any(matches(o,'TAKE_PROFIT',target) for o in orders))
+
+async def _close_unprotected_position(mode:str,client,position:dict,symbol:str,side:str,reason:str)->bool:
+    position_id=position.get('positionId')
+    if not position_id:return False
+    for attempt in range(2):
+        try:
+            await client.close_position(str(position_id))
+        except Exception:
+            pass
+        exchange_cache.pop(mode,None)
+        try:
+            refreshed=await exchange_snapshot(mode,force=True)
+        except Exception:
+            if attempt==0:await asyncio.sleep(0.5)
+            continue
+        remains=next((p for p in refreshed.get('positions',[]) if p.get('symbol')==symbol and p.get('side')==side),None)
+        if not remains:
+            audit_event(mode,'EXIT',f'Position closed by safety action: {reason}.',symbol,
+                {'position_id':str(position_id),'attempts':attempt+1})
+            return True
+        position=remains;position_id=position.get('positionId')
+        if attempt==0:await asyncio.sleep(0.5)
+    return False
+
+async def ensure_exchange_protection(mode:str,position:dict,managed:dict,account:dict)->bool:
+    """Repair missing exchange-side brackets; close and halt if verified protection fails."""
+    symbol=position.get('symbol');side=position.get('side');client=environment_client(mode)
+    try:
+        stop=float(managed.get('stop_loss') or position.get('stop_loss') or 0)
+        target=float(managed.get('take_profit') or position.get('take_profit') or 0)
+        if stop<=0 or target<=0:raise ValueError('Saved TP/SL levels are unavailable')
+        has_stop,has_target=_position_protection_state(account,symbol,side,stop,target,position.get('quantity'))
+        for kind,order_type,trigger,already in (('STOP','STOP_MARKET',stop,has_stop),('TAKE_PROFIT','TAKE_PROFIT_MARKET',target,has_target)):
+            if already:continue
+            audit_event(mode,'PROTECTION','Missing exchange-side protection detected; attempting automatic repair.',symbol,
+                {'order_type':order_type,'trigger_price':trigger})
+            submission_error=None
+            for attempt in range(2):
+                # A successful write with a delayed open-order snapshot is
+                # ambiguous; reconcile it, never replay it as a duplicate.
+                should_submit=attempt==0 or (submission_error is not None and
+                    isinstance(submission_error,BingXAPIError) and submission_error.code is not None and
+                    str(submission_error.code) not in {'100500','109500','110500'})
+                if attempt==1:await asyncio.sleep(1.0)
+                if should_submit:
+                    try:
+                        await client.place_protective_order(symbol,side,position.get('quantity'),order_type,trigger)
+                        submission_error=None
+                    except Exception as exc:
+                        submission_error=exc
+                exchange_cache.pop(mode,None)
+                try: refreshed=await exchange_snapshot(mode,force=True)
+                except Exception: refreshed=None
+                if refreshed:
+                    has_stop,has_target=_position_protection_state(refreshed,symbol,side,stop,target,position.get('quantity'))
+                    found=has_stop if kind=='STOP' else has_target
+                    if found:
+                        account=refreshed
+                        audit_event(mode,'PROTECTION','Exchange-side protective order accepted and verified.',symbol,
+                            {'order_type':order_type,'trigger_price':trigger,'attempt':attempt+1})
+                        break
+                if attempt==0:await asyncio.sleep(0.5)
+            else:
+                closed=await _close_unprotected_position(mode,client,position,symbol,side,
+                    f'{kind} protection could not be established after two safe attempts')
+                if closed:return False
+                halt_automated_trading(f'{mode} could not establish {kind} protection or confirm emergency close for {symbol}; automation stopped.',mode)
+                return False
+        exchange_cache.pop(mode,None)
+        verified=await exchange_snapshot(mode,force=True)
+        has_stop,has_target=_position_protection_state(verified,symbol,side,stop,target,position.get('quantity'))
+        if has_stop and has_target:
+            return True
+        closed=await _close_unprotected_position(mode,client,position,symbol,side,'final TP/SL verification failed')
+        if closed:return False
+        halt_automated_trading(f'{mode} TP/SL verification and emergency close failed for {symbol}; automation stopped.',mode)
+        return False
+    except Exception as exc:
+        closed=await _close_unprotected_position(mode,client,position,symbol,side,'protection repair raised an error')
+        if closed:
+            audit_event(mode,'PROTECTION','Protection recovery failed; the position was closed by the safety path.',symbol,{'reason':str(exc)[:250]})
+            return False
+        halt_automated_trading(f'{mode} protection recovery failed for {symbol}; emergency close could not be verified.',mode)
+        return False
+
 async def monitor_automated_position(mode:str,symbol:str,current:float,account:dict|None=None):
     managed=read_trading_setting(f'{mode.lower()}_bot_positions',{})
     if not isinstance(managed,dict) or symbol not in managed:return
+    position=next((p for p in (account or {}).get('positions',[]) if p.get('symbol')==symbol and p.get('side')==managed[symbol].get('side')),None)
+    if not position:
+        audit_event(mode,'EXIT','BingX reports the managed position closed; exchange-side exit was reconciled.',symbol,
+            {'side':managed[symbol].get('side'),'order_id':managed[symbol].get('order_id'),'client_order_id':managed[symbol].get('client_order_id')})
+        managed.pop(symbol,None);write_trading_setting(f'{mode.lower()}_bot_positions',managed);return
+    stop=float(managed[symbol].get('stop_loss') or position.get('stop_loss') or 0)
+    target=float(managed[symbol].get('take_profit') or position.get('take_profit') or 0)
+    side=managed[symbol].get('side')
+    if not await ensure_exchange_protection(mode,position,managed[symbol],account or {}):
+        return
     try:
         latest=await fetch_klines(symbol,'1m',2,market_base(mode))
         current=float(latest.iloc[-1].close)
         prices[symbol]=current
-    except Exception:
-        halt_automated_trading(f'{mode} live price unavailable while monitoring {symbol}; automation stopped safely.',mode)
+    except Exception as exc:
+        try: storage.log_bot_event(mode,'PRICE_RECOVERY','Local exit monitor is waiting for market data; verified exchange-side TP/SL remain active.',symbol,{'error':str(exc)[:200]})
+        except Exception: pass
         return
-    position=next((p for p in (account or {}).get('positions',[]) if p.get('symbol')==symbol and p.get('side')==managed[symbol].get('side')),None)
-    if not position:
-        managed.pop(symbol,None);write_trading_setting(f'{mode.lower()}_bot_positions',managed);return
-    protection=[o for o in (account or {}).get('open_orders',[]) if isinstance(o,dict) and o.get('symbol')==symbol]
-    has_stop=any('STOP' in str(o.get('type','')).upper() for o in protection)
-    has_target=any('TAKE_PROFIT' in str(o.get('type','')).upper() for o in protection)
-    stop=float(managed[symbol].get('stop_loss') or position.get('stop_loss') or 0)
-    target=float(managed[symbol].get('take_profit') or position.get('take_profit') or 0)
-    side=managed[symbol].get('side')
     triggered=(side=='LONG' and (current<=stop or current>=target)) or (side=='SHORT' and (current>=stop or current<=target))
     if not triggered:
-        if not has_stop or not has_target:
-            halt_automated_trading(f'{mode} protection missing for {symbol}; automation stopped. Check BingX TP/SL before restarting.',mode)
         return
+    audit_event(mode,'EXIT','Configured TP/SL level reached; sending exchange close and verifying position removal.',symbol,
+        {'side':side,'current_price':current,'stop_loss':stop,'take_profit':target})
     client=environment_client(mode)
     position_id=position.get('positionId')
     if not position_id:
@@ -514,6 +686,7 @@ async def monitor_automated_position(mode:str,symbol:str,current:float,account:d
         still_open=any(p.get('symbol')==symbol and p.get('side')==side for p in refreshed['positions'])
         if still_open:raise BingXAPIError(f'{mode} TP/SL exit did not close the exchange position')
         managed.pop(symbol,None);write_trading_setting(f'{mode.lower()}_bot_positions',managed)
+        audit_event(mode,'EXIT','Automated position exit verified on BingX.',symbol,{'side':side,'reason':'strategy TP/SL trigger','position_id':str(position_id)})
     except Exception:
         try:
             refreshed=await exchange_snapshot(mode,force=True)
@@ -551,6 +724,12 @@ async def cycle(active_mode:str|None=None,allow_trading:bool=True):
             market_cache[symbol]=df_5m
             signal=analyze_smc(df_1h,df_15m,df_5m,settings.min_signal_score,risk['risk_reward']); state['signals'][symbol]=signal
             if signal.get('price'): prices[symbol]=signal['price']
+            if bot_active:
+                side=signal.get('signal') if signal.get('signal') in ('LONG','SHORT') else None
+                audit_event(active_mode,'DECISION',
+                    f"Strategy evaluation: {'candidate '+side if side else 'no entry signal'}.",symbol,
+                    {'signal':side,'score':signal.get('score'),'reason':signal.get('reason'),
+                     'candle_time':signal.get('candle_time'),'price':signal.get('price')})
             if bot_active and state['running'] and state.get('bot_environment')==active_mode and ext_mode and ext_account and signal.get('price'):
                 await monitor_automated_position(ext_mode,symbol,float(signal['price']),ext_account)
             if active_mode=='PAPER' and len(df_5m)>=2:
@@ -570,6 +749,9 @@ async def cycle(active_mode:str|None=None,allow_trading:bool=True):
         except Exception as exc:
             detail=exc.detail if isinstance(exc,HTTPException) else str(exc) if isinstance(exc,BingXAPIError) else f"Unexpected {type(exc).__name__}; details suppressed."
             state['errors'].append(f"{symbol}: {detail}"); state['errors']=state['errors'][-40:]
+            if bot_active:
+                try: storage.log_bot_event(active_mode,'DECISION_ERROR',f'Automated scan or execution decision failed: {detail}',symbol)
+                except Exception: pass
             if ext_mode and uncertain_orders(ext_mode):execution_ready=False
     state['last_cycle']=datetime.now(timezone.utc).isoformat()
     if active_mode=='PAPER': storage.save_equity(broker.balance,broker.equity(prices),broker.unrealized(prices))
@@ -926,6 +1108,7 @@ async def start_bot(body:BotStart):
                 raise HTTPException(403,f"{selected} automated trading requires positive BingX equity and available margin")
             if exchange_trades_today(account)>=min(int(risk['max_trades_per_day']),LIVE_DAILY_TRADE_LIMIT):
                 raise HTTPException(403,f"{selected} daily trade limit reached")
+        audit_event(selected,'BOT','Automated trading start approved after environment and account checks.',details={'risk_per_trade':risk['risk_per_trade'],'risk_reward':risk['risk_reward'],'leverage':risk['leverage'],'max_open_positions':risk['max_open_positions'],'max_trades_per_day':risk['max_trades_per_day']})
         set_bot_status(selected,'RUNNING')
         if not state['running']:raise HTTPException(503,'Trading state could not be persisted; the bot did not start')
         state['safety_halt']=False
@@ -941,6 +1124,8 @@ async def stop_bot():
     async with bot_control_lock:
         selected=state.get('bot_environment') or state['mode']
         set_bot_status(selected,'STOPPED')
+        try: audit_event(selected,'BOT','Automated trading stopped by user.')
+        except HTTPException: pass
         global bot_task,bot_task_environment
         bot_stop_event.set()
         if bot_task and not bot_task.done():

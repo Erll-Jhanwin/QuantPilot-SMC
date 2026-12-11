@@ -27,7 +27,7 @@ export default function CandlestickChart({ candles, price }) {
       <div className="candle-price"><strong>{fmt(price ?? active.close)}</strong><span>USDT</span><small>{shortTime(active.time)}</small></div>
       <div className="candle-ohlc"><span>O <b>{fmt(active.open)}</b></span><span>H <b>{fmt(active.high)}</b></span><span>L <b>{fmt(active.low)}</b></span><span>C <b className={Number(active.close) >= Number(active.open) ? 'positive' : 'negative'}>{fmt(active.close)}</b></span></div>
       <div className="candle-ranges" aria-label="Chart range">
-        {[30, 60, 120].map(n => <button key={n} className={range === n ? 'active' : ''} onClick={() => { setRange(n); setHovered(null) }}>{n}</button>)}
+        {[30, 60, 120].map(n => <button key={n} type="button" className={range === n ? 'active' : ''} aria-pressed={range === n} aria-label={`Show last ${n} candles`} onClick={() => { setRange(n); setHovered(null) }}>{n}</button>)}
       </div>
     </div>
     <div className="candle-svg-scroll"><svg className="candle-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`Candlestick price chart with ${bars.length} five-minute candles`} onMouseLeave={() => setHovered(null)}>

@@ -132,26 +132,7 @@ npm install
 npm run dev
 ```
 
-## Configuration
 
-Edit `backend/.env` (never commit secrets). Set a unique administrator username and a strong password before starting the backend:
-
-```dotenv
-ADMIN_USERNAME=your-private-admin-name
-ADMIN_PASSWORD=replace-with-a-long-unique-password
-STARTING_BALANCE=100
-RISK_PER_TRADE=0.01
-RISK_REWARD=3.0
-LEVERAGE=5
-MAX_OPEN_POSITIONS=5
-MAX_TRADES_PER_DAY=10
-DAILY_LOSS_LIMIT=0.02
-MIN_SIGNAL_SCORE=75
-TIMEFRAME=5m
-POLL_SECONDS=15
-TAKER_FEE_RATE=0.0005
-ENABLE_VST_ORDERS=false
-```
 
 The frontend never receives these values. The backend returns an error for all dashboard API access without a valid login. Session records survive backend restarts and are revoked when you log out. For HTTPS deployments, set `APP_ENV=production` so the session cookie uses the Secure and cross-site cookie settings; update `CORS_ORIGINS` to the exact frontend origin.
 
@@ -216,17 +197,3 @@ bingx-futures-bot/
     └── package.json
 ```
 
-## Safety checklist
-
-- [x] PAPER is the default mode.
-- [x] Live production integration uses separate backend-only credentials and a separate activation gate.
-- [x] Live environment switching, bot activation, and every manual Live order require explicit confirmation.
-- [x] Automated Demo/Live entries run the shared SMC strategy and preflight the exact order parameters before placing an exchange order.
-- [x] Automated exchange orders verify BingX fill state and both attached protective orders; unresolved responses halt automation for reconciliation.
-- [x] BingX Live trading remains disabled in the local backend configuration while account funds are zero; no Live orders were placed.
-- [x] VST orders are disabled by default and require explicit confirmation.
-- [x] API secrets are read by the backend, not exposed in frontend code.
-- [x] Risk-per-trade and leverage caps are validated by the API.
-- [x] Maximum daily trade count is enforced by Paper and BingX exchange order history, capped at 10.
-- [x] A small VST/Testnet automated order was preflighted, filled, verified with TP/SL, and closed after the check.
-- [ ] Strategy profitability has not been established; forward paper testing is required.

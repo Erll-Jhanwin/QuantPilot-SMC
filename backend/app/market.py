@@ -21,6 +21,11 @@ _cache: dict[tuple, tuple[float, pd.DataFrame]] = {}
 _clients: WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = WeakKeyDictionary()
 _semaphores: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
 _inflight: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple, asyncio.Task]] = WeakKeyDictionary()
+_context_cache: dict[tuple, tuple[float, dict]] = {}
+_open_interest_previous: dict[tuple, float] = {}
+_sentiment_cache: tuple[float, dict] | None = None
+_sentiment_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
+MARKET_CONTEXT_TTL = 20.0
 
 
 class _RetryableMarketError(RuntimeError):
@@ -184,3 +189,118 @@ async def fetch_klines(symbol: str, interval: str = "15m", limit: int = 300, bas
     finally:
         if created and inflight.get(key) is task:
             inflight.pop(key, None)
+
+
+async def fetch_market_context(symbol: str, base_url: str = BASE_URL) -> dict:
+    """Fetch cached public microstructure and perpetual positioning context."""
+    base_url = base_url.rstrip("/")
+    key = (base_url, symbol)
+    cached = _context_cache.get(key)
+    now = time.monotonic()
+    if cached is not None and now - cached[0] <= MARKET_CONTEXT_TTL:
+        return dict(cached[1])
+
+    client = _get_loop_client(asyncio.get_running_loop())
+    semaphore = _get_loop_semaphore(asyncio.get_running_loop())
+
+    async def get(path: str, params: dict) -> dict:
+        async with semaphore:
+            response = await client.get(f"{base_url}{path}", params=params, headers=HEADERS)
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict) or payload.get("code") not in (0, "0", None):
+            raise RuntimeError("Market context endpoint returned an invalid response")
+        return payload.get("data")
+
+    global _sentiment_cache
+    loop = asyncio.get_running_loop()
+    sentiment_lock = _sentiment_locks.get(loop)
+    if sentiment_lock is None:
+        sentiment_lock = asyncio.Lock()
+        _sentiment_locks[loop] = sentiment_lock
+
+    async def fetch_sentiment() -> dict:
+        async with sentiment_lock:
+            cached_sentiment = _sentiment_cache
+            if cached_sentiment is not None and time.monotonic() - cached_sentiment[0] < 900:
+                return dict(cached_sentiment[1])
+            try:
+                response = await client.get("https://api.alternative.me/fng/", params={"limit": 1}, timeout=8)
+                response.raise_for_status()
+                rows = response.json().get("data", [])
+                row = rows[0] if rows else {}
+                value = int(row["value"])
+                observed = int(row["timestamp"])
+                result = {"source": "Alternative.me Crypto Fear & Greed Index", "value": value,
+                          "classification": str(row.get("value_classification", "Unknown")),
+                          "observed_at": observed * 1000,
+                          "fresh": 0 <= int(time.time()) - observed <= 36 * 3600}
+                _sentiment_cache = (time.monotonic(), result)
+                return dict(result)
+            except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+                return {"source": "Alternative.me Crypto Fear & Greed Index", "value": None,
+                        "classification": "Unavailable", "observed_at": None, "fresh": False}
+
+    try:
+        depth, trades, premium, interest = await asyncio.gather(
+            get("/openApi/swap/v2/quote/depth", {"symbol": symbol, "limit": 20}),
+            get("/openApi/swap/v2/quote/trades", {"symbol": symbol, "limit": 100}),
+            get("/openApi/swap/v2/quote/premiumIndex", {"symbol": symbol}),
+            get("/openApi/swap/v2/quote/openInterest", {"symbol": symbol}),
+        )
+        sentiment = await fetch_sentiment()
+        if not isinstance(depth, dict) or not isinstance(trades, list) or not isinstance(interest, dict):
+            raise RuntimeError("Market context response was incomplete")
+        current_ms = int(time.time() * 1000)
+        depth_time = int(depth.get("T", 0) or 0)
+        if not depth_time or abs(current_ms - depth_time) > 30_000:
+            raise RuntimeError("Order book snapshot is stale")
+        bid_qty = sum(float(level[1]) for level in depth.get("bids", []) if len(level) >= 2)
+        ask_qty = sum(float(level[1]) for level in depth.get("asks", []) if len(level) >= 2)
+        book_total = bid_qty + ask_qty
+        book_imbalance = (bid_qty - ask_qty) / book_total if book_total > 0 else 0.0
+        buy_qty = sell_qty = 0.0
+        cutoff_ms = int(time.time() * 1000) - 5 * 60 * 1000
+        recent_trades = [trade for trade in trades if int(trade.get("time", trade.get("ts", 0)) or 0) >= cutoff_ms]
+        if len(recent_trades) < 20:
+            raise RuntimeError("Recent trade sample is too small")
+        latest_trade_ms = max(int(trade.get("time", trade.get("ts", 0)) or 0) for trade in recent_trades)
+        if current_ms - latest_trade_ms > 60_000:
+            raise RuntimeError("Recent trade sample is stale")
+        for trade in recent_trades:
+            try:
+                # isBuyerMaker means the aggressive side was the seller.
+                qty = float(trade.get("qty", 0))
+                if trade.get("isBuyerMaker") is True:
+                    sell_qty += qty
+                elif trade.get("isBuyerMaker") is False:
+                    buy_qty += qty
+            except (TypeError, ValueError):
+                continue
+        trade_total = buy_qty + sell_qty
+        trade_imbalance = (buy_qty - sell_qty) / trade_total if trade_total > 0 else 0.0
+        imbalance = 0.5 * book_imbalance + 0.5 * trade_imbalance
+        oi = float(interest.get("openInterest"))
+        previous = _open_interest_previous.get(key)
+        oi_change = ((oi / previous) - 1.0) * 100 if previous and previous > 0 else None
+        _open_interest_previous[key] = oi
+        if isinstance(premium, list):
+            premium = next((item for item in premium if item.get("symbol") == symbol), {})
+        premium = premium if isinstance(premium, dict) else {}
+        snapshot = {
+            "fresh": True,
+            "observed_at": int(time.time() * 1000),
+            "order_flow": {"imbalance": imbalance, "book_imbalance": book_imbalance,
+                           "trade_imbalance": trade_imbalance, "sample_count": len(recent_trades)},
+            "derivatives": {"funding_rate": float(premium["lastFundingRate"]) if premium.get("lastFundingRate") is not None else None,
+                            "open_interest": oi, "open_interest_change_pct": oi_change},
+            "global_sentiment": sentiment,
+        }
+        _context_cache[key] = (now, snapshot)
+        return dict(snapshot)
+    except (httpx.HTTPError, RuntimeError, TypeError, ValueError, KeyError):
+        if cached is not None and now - cached[0] <= MARKET_CONTEXT_TTL * 3:
+            stale = dict(cached[1])
+            stale["fresh"] = False
+            return stale
+        return {"fresh": False, "observed_at": None, "order_flow": {}, "derivatives": {}}

@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, SecretStr
 from .config import settings, SYMBOLS
-from .market import fetch_klines, close_client as close_market_client, BASE_URL as LIVE_MARKET_BASE
+from .market import fetch_klines, fetch_market_context, close_client as close_market_client, BASE_URL as LIVE_MARKET_BASE
 from .strategy import analyze, analyze_smc, enrich
 from .paper import broker, build_position_plan
 from . import storage
@@ -732,12 +732,12 @@ async def cycle(active_mode:str|None=None,allow_trading:bool=True):
     for symbol in SYMBOLS:
         if allow_trading and not state['running']:break
         try:
-            df_1h,df_15m,df_5m=await asyncio.gather(fetch_klines(symbol,'1h',300,base_url),fetch_klines(symbol,'15m',300,base_url),fetch_klines(symbol,'5m',500,base_url))
+            df_1h,df_15m,df_5m,market_context=await asyncio.gather(fetch_klines(symbol,'1h',300,base_url),fetch_klines(symbol,'15m',300,base_url),fetch_klines(symbol,'5m',500,base_url),fetch_market_context(symbol,base_url))
             market_cache[symbol]=df_5m
             try:paper_threshold=int(storage.get_setting('paper_signal_threshold',settings.min_signal_score))
             except Exception:paper_threshold=int(settings.min_signal_score)
             strategy_threshold=paper_threshold if active_mode=='PAPER' else int(settings.min_signal_score)
-            signal=analyze_smc(df_1h,df_15m,df_5m,strategy_threshold,risk['risk_reward']); state['signals'][symbol]=signal
+            signal=analyze_smc(df_1h,df_15m,df_5m,strategy_threshold,risk['risk_reward'],market_context); state['signals'][symbol]=signal
             learning_context=learning.build_context(df_5m,signal)
             if signal.get('price'): prices[symbol]=signal['price']
             if bot_active:
@@ -753,8 +753,8 @@ async def cycle(active_mode:str|None=None,allow_trading:bool=True):
                 try:
                     shadow=learning_shadow.get_state()
                     if shadow.get('status')=='SHADOWING':
-                        shadow_base=analyze_smc(df_1h,df_15m,df_5m,int(shadow['baseline_threshold']),risk['risk_reward'])
-                        shadow_candidate=analyze_smc(df_1h,df_15m,df_5m,int(shadow['candidate_threshold']),risk['risk_reward'])
+                        shadow_base=analyze_smc(df_1h,df_15m,df_5m,int(shadow['baseline_threshold']),risk['risk_reward'],market_context)
+                        shadow_candidate=analyze_smc(df_1h,df_15m,df_5m,int(shadow['candidate_threshold']),risk['risk_reward'],market_context)
                         learning_shadow.on_closed_candle(symbol,int(closed.time),shadow_base,shadow_candidate,float(closed.high),float(closed.low),float(closed.close))
                 except Exception:
                     # Shadow evaluation is isolated from the Paper execution path.
@@ -1097,8 +1097,8 @@ async def market_detail(symbol:str):
         signal=state['signals'].get(symbol)
         if df_5m is None or signal is None:
             base_url=market_base()
-            df_1h,df_15m,df_5m=await asyncio.gather(fetch_klines(symbol,'1h',300,base_url),fetch_klines(symbol,'15m',300,base_url),fetch_klines(symbol,'5m',500,base_url))
-            signal=analyze_smc(df_1h,df_15m,df_5m,settings.min_signal_score,risk['risk_reward'])
+            df_1h,df_15m,df_5m,market_context=await asyncio.gather(fetch_klines(symbol,'1h',300,base_url),fetch_klines(symbol,'15m',300,base_url),fetch_klines(symbol,'5m',500,base_url),fetch_market_context(symbol,base_url))
+            signal=analyze_smc(df_1h,df_15m,df_5m,settings.min_signal_score,risk['risk_reward'],market_context)
             market_cache[symbol]=df_5m; state['signals'][symbol]=signal
             if signal.get('price') is not None: prices[symbol]=signal['price']
         candles=enrich(df_5m).tail(120)
@@ -1174,7 +1174,7 @@ async def trades(limit:int=500):
 @app.get('/api/equity')
 async def equity(): return storage.get_equity(500) if state['mode']=='PAPER' else (await exchange_snapshot(state['mode']))['equity_history']
 @app.get('/api/strategy')
-async def strategy(): return {"signals":state['signals'],"timeframes":{"trend":"1h","setup":"15m","entry":"5m"},"definitions":{"trend":"1H EMA 50/200 and price alignment","liquidity":"5M swing liquidity sweep","structure":"5M market structure shift / BOS","displacement":"ATR-scaled directional candle","fvg":"Three-candle fair value gap","order_block":"Recent opposing candle proxy","premium_discount":"15M dealing range equilibrium"},"threshold":int(storage.get_setting('paper_signal_threshold',settings.min_signal_score)) if state['mode']=='PAPER' else settings.min_signal_score}
+async def strategy(): return {"signals":state['signals'],"timeframes":{"trend":"1h","setup":"15m","entry":"5m"},"definitions":{"trend":"1H EMA 50/200 and price alignment","liquidity":"5M swing liquidity sweep","structure":"5M market structure shift / BOS","displacement":"ATR-scaled directional candle","fvg":"Three-candle fair value gap retest","order_block":"Recent opposing candle proxy","supply_demand":"Fresh 15M impulse-origin zone with at most one retest","order_flow":"Fresh 5m trade delta blended with top-20 book imbalance","sentiment":"Funding crowding, open-interest change, and daily Alternative.me Fear & Greed Index","fundamental":"Perpetual funding/open-interest context only; token, on-chain, news, and event feeds are not configured"},"threshold":int(storage.get_setting('paper_signal_threshold',settings.min_signal_score)) if state['mode']=='PAPER' else settings.min_signal_score}
 @app.get('/api/risk')
 async def get_risk():
     if state['mode'] in {'DEMO','LIVE'}:

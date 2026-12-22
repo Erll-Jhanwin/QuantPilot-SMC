@@ -57,6 +57,9 @@ def build_context(df: pd.DataFrame | None, signal: dict | None = None) -> dict:
         "signal": str(signal.get("signal") or signal.get("candidate") or "UNKNOWN"),
         "market_bias": str(signal.get("market_bias") or "UNKNOWN"),
         "votes": signal.get("votes") if isinstance(signal.get("votes"), dict) else {},
+        "entry_quality": signal.get("entry_quality") if isinstance(signal.get("entry_quality"), dict) else {},
+        "supply_demand": signal.get("supply_demand") if isinstance(signal.get("supply_demand"), dict) else {},
+        "market_context": signal.get("market_context") if isinstance(signal.get("market_context"), dict) else {},
         "reason": str(signal.get("reason") or "")[:300],
         "captured_at": datetime.now(timezone.utc).isoformat(),
     }

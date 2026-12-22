@@ -12,6 +12,9 @@ from .strategy import analyze, analyze_smc, enrich
 from .paper import broker, build_position_plan
 from . import storage
 from .backtest import run_backtest
+from . import learning
+from . import learning_shadow
+from . import exchange_learning
 from .vst import vst, live, BingXAPIError
 
 BOT_ENVIRONMENTS=('PAPER','DEMO','LIVE')
@@ -250,6 +253,14 @@ async def exchange_snapshot(mode:str,force:bool=False)->dict:
             'history_verified':history_verified,'orders_verified':history_verified,
             'fills_verified':fills_verified,'risk_data_verified':risk_data_verified,
             'outstanding_orders_verified':open_orders_verified}
+    if fills_verified:
+        managed_learning=read_trading_setting(f'{mode.lower()}_bot_positions',{})
+        try:
+            learning_sync=exchange_learning.ingest_fills(mode,fills,managed_learning)
+            result['learning_sync']=learning_sync
+        except Exception:
+            # Learning reconciliation cannot interrupt account refresh or protected execution.
+            result['learning_sync']={"status":"RECOVERING"}
     exchange_cache[mode]={'at':datetime.now(timezone.utc),'data':result}
     update_connection_status(mode,'CONNECTED' if risk_data_verified else 'RECOVERING',
         None if risk_data_verified else risk_error)
@@ -498,7 +509,8 @@ async def _execute_strategy_order(symbol:str,signal:dict,mode:str,candle_key:str
         managed=read_trading_setting(f'{mode.lower()}_bot_positions',{})
         if not isinstance(managed,dict):managed={}
         managed[symbol]={'side':side,'stop_loss':stop,'take_profit':target,
-            'client_order_id':client_order_id,'order_id':str(order_id),'opened_at':datetime.now(timezone.utc).isoformat()}
+            'client_order_id':client_order_id,'order_id':str(order_id),'opened_at':datetime.now(timezone.utc).isoformat(),
+            'entry_context':learning.build_context(market_cache.get(symbol),signal)}
         write_trading_setting(f'{mode.lower()}_bot_positions',managed)
         audit_event(mode,'ENTRY_FILLED','BingX fill and both exchange-side protective orders verified.',symbol,
             {'order_id':str(order_id),'status':confirmed.get('status'),'executed_quantity':confirmed.get('executedQty'),
@@ -722,7 +734,11 @@ async def cycle(active_mode:str|None=None,allow_trading:bool=True):
         try:
             df_1h,df_15m,df_5m=await asyncio.gather(fetch_klines(symbol,'1h',300,base_url),fetch_klines(symbol,'15m',300,base_url),fetch_klines(symbol,'5m',500,base_url))
             market_cache[symbol]=df_5m
-            signal=analyze_smc(df_1h,df_15m,df_5m,settings.min_signal_score,risk['risk_reward']); state['signals'][symbol]=signal
+            try:paper_threshold=int(storage.get_setting('paper_signal_threshold',settings.min_signal_score))
+            except Exception:paper_threshold=int(settings.min_signal_score)
+            strategy_threshold=paper_threshold if active_mode=='PAPER' else int(settings.min_signal_score)
+            signal=analyze_smc(df_1h,df_15m,df_5m,strategy_threshold,risk['risk_reward']); state['signals'][symbol]=signal
+            learning_context=learning.build_context(df_5m,signal)
             if signal.get('price'): prices[symbol]=signal['price']
             if bot_active:
                 side=signal.get('signal') if signal.get('signal') in ('LONG','SHORT') else None
@@ -733,13 +749,22 @@ async def cycle(active_mode:str|None=None,allow_trading:bool=True):
             if bot_active and state['running'] and state.get('bot_environment')==active_mode and ext_mode and ext_account and signal.get('price'):
                 await monitor_automated_position(ext_mode,symbol,float(signal['price']),ext_account)
             if active_mode=='PAPER' and len(df_5m)>=2:
-                closed=df_5m.iloc[-2]; broker.mark(symbol,float(closed.high),float(closed.low),float(closed.close))
+                closed=df_5m.iloc[-2]; broker.mark(symbol,float(closed.high),float(closed.low),float(closed.close),learning_context)
+                try:
+                    shadow=learning_shadow.get_state()
+                    if shadow.get('status')=='SHADOWING':
+                        shadow_base=analyze_smc(df_1h,df_15m,df_5m,int(shadow['baseline_threshold']),risk['risk_reward'])
+                        shadow_candidate=analyze_smc(df_1h,df_15m,df_5m,int(shadow['candidate_threshold']),risk['risk_reward'])
+                        learning_shadow.on_closed_candle(symbol,int(closed.time),shadow_base,shadow_candidate,float(closed.high),float(closed.low),float(closed.close))
+                except Exception:
+                    # Shadow evaluation is isolated from the Paper execution path.
+                    pass
             if allow_trading and execution_ready and state['running'] and state.get('bot_environment')==active_mode and state['mode']==active_mode and signal.get('signal') in ('LONG','SHORT'):
                 entry_key=f"{active_mode}:{symbol}"
                 candle_key=signal.get('candle_time')
                 if candle_key and last_entry_candle.get(entry_key)!=candle_key:
                     if active_mode=='PAPER':
-                        opened=broker.open(symbol,signal['signal'],signal['price'],signal['atr'],signal.get('reason'),signal.get('stop_loss')) if storage.reserve_strategy_entry(active_mode,symbol,candle_key) else None
+                        opened=broker.open(symbol,signal['signal'],signal['price'],signal['atr'],signal.get('reason'),signal.get('stop_loss'),learning_context) if storage.reserve_strategy_entry(active_mode,symbol,candle_key) else None
                     else:
                         opened=await execute_strategy_order(symbol,signal,active_mode,candle_key,ext_account,require_running=True)
                     if opened:
@@ -1149,7 +1174,7 @@ async def trades(limit:int=500):
 @app.get('/api/equity')
 async def equity(): return storage.get_equity(500) if state['mode']=='PAPER' else (await exchange_snapshot(state['mode']))['equity_history']
 @app.get('/api/strategy')
-async def strategy(): return {"signals":state['signals'],"timeframes":{"trend":"1h","setup":"15m","entry":"5m"},"definitions":{"trend":"1H EMA 50/200 and price alignment","liquidity":"5M swing liquidity sweep","structure":"5M market structure shift / BOS","displacement":"ATR-scaled directional candle","fvg":"Three-candle fair value gap","order_block":"Recent opposing candle proxy","premium_discount":"15M dealing range equilibrium"},"threshold":settings.min_signal_score}
+async def strategy(): return {"signals":state['signals'],"timeframes":{"trend":"1h","setup":"15m","entry":"5m"},"definitions":{"trend":"1H EMA 50/200 and price alignment","liquidity":"5M swing liquidity sweep","structure":"5M market structure shift / BOS","displacement":"ATR-scaled directional candle","fvg":"Three-candle fair value gap","order_block":"Recent opposing candle proxy","premium_discount":"15M dealing range equilibrium"},"threshold":int(storage.get_setting('paper_signal_threshold',settings.min_signal_score)) if state['mode']=='PAPER' else settings.min_signal_score}
 @app.get('/api/risk')
 async def get_risk():
     if state['mode'] in {'DEMO','LIVE'}:
@@ -1184,6 +1209,104 @@ async def backtest(symbol:str,limit:int=1000):
     if symbol not in SYMBOLS: raise HTTPException(400,'Unsupported symbol')
     df=await fetch_klines(symbol,settings.timeframe,min(max(limit,300),1500),market_base())
     return run_backtest(df,settings.starting_balance,risk['risk_per_trade'],risk['taker_fee_rate'],risk['leverage'],risk['sl_atr_multiplier'],risk['risk_reward'])
+
+@app.get('/api/learning/summary')
+async def learning_summary():
+    records=storage.get_learning_records(5000)
+    shadow=learning_shadow.get_state()
+    active_threshold=int(storage.get_setting('paper_signal_threshold',settings.min_signal_score))
+    incomplete_exchange=sum(int((storage.get_setting(f'exchange_learning_state_{mode.lower()}',{}) or {}).get('incomplete_total',0)) for mode in ('DEMO','LIVE'))
+    return {**learning.summarize(records,storage.get_setting('learning_optimization_history',[])),
+            "recent_analyses":records[:25],
+            "incomplete_exchange_fills":incomplete_exchange,
+            "current_threshold":active_threshold,
+            "strategy_status":{"baseline":f"SMC score {settings.min_signal_score}","optimized":f"Paper score {active_threshold}" if active_threshold!=int(settings.min_signal_score) else "No validated optimization active","live_authorized":False},
+            "shadow":shadow,
+            "strategy_versions":storage.get_setting('paper_strategy_versions',[])}
+
+@app.get('/api/learning/analyses')
+async def learning_analyses(limit:int=100,offset:int=0):
+    bounded=max(1,min(int(limit),200)); start=max(0,min(int(offset),5000))
+    rows=storage.get_learning_records(5000)
+    return {"total":len(rows),"limit":bounded,"offset":start,"items":rows[start:start+bounded]}
+
+class LearningOptimizationRequest(BaseModel):
+    symbols:list[str]=Field(default_factory=list,max_length=3)
+    candidate_thresholds:list[int]=Field(default_factory=lambda:[70,80],min_length=1,max_length=4)
+
+@app.get('/api/learning/optimizations')
+async def learning_optimizations():
+    return {"history":storage.get_setting('learning_optimization_history',[]),"shadow":learning_shadow.get_state(),
+            "paper_threshold":int(storage.get_setting('paper_signal_threshold',settings.min_signal_score)),
+            "strategy_versions":storage.get_setting('paper_strategy_versions',[])}
+
+class LearningActionRequest(BaseModel):
+    confirm:bool=False
+
+@app.post('/api/learning/strategy/activate')
+async def activate_learning_strategy(body:LearningActionRequest):
+    if state['mode']!='PAPER':raise HTTPException(409,'Optimized thresholds can only be activated in the Paper environment')
+    if state['running'] and state.get('bot_environment')=='PAPER':raise HTTPException(409,'Stop the Paper bot before activating a strategy version')
+    if not body.confirm:raise HTTPException(400,'Explicit confirmation is required to activate a validated Paper threshold')
+    try:version=learning_shadow.activate()
+    except ValueError as exc:raise HTTPException(409,str(exc)) from exc
+    storage.log_bot_event('PAPER','LEARNING_ACTIVATION','Validated score threshold activated for Paper only.',details=version)
+    return version
+
+@app.post('/api/learning/strategy/rollback')
+async def rollback_learning_strategy(body:LearningActionRequest):
+    if state['mode']!='PAPER':raise HTTPException(409,'Paper strategy rollback is available only in the Paper environment')
+    if state['running'] and state.get('bot_environment')=='PAPER':raise HTTPException(409,'Stop the Paper bot before rolling back a strategy version')
+    if not body.confirm:raise HTTPException(400,'Explicit confirmation is required to roll back the Paper threshold')
+    try:threshold=learning_shadow.rollback()
+    except ValueError as exc:raise HTTPException(409,str(exc)) from exc
+    storage.log_bot_event('PAPER','LEARNING_ROLLBACK','Paper threshold rolled back to its recorded prior value.',details={"threshold":threshold})
+    return {"threshold":threshold,"status":"ROLLED_BACK"}
+
+@app.post('/api/learning/optimize')
+async def learning_optimize(body:LearningOptimizationRequest):
+    if state['mode']!='PAPER':raise HTTPException(409,'Threshold evaluation and Paper shadowing require the Paper environment')
+    symbols=body.symbols or SYMBOLS[:1]
+    if any(symbol not in SYMBOLS for symbol in symbols):raise HTTPException(400,'Unsupported symbol in optimization request')
+    thresholds=sorted(set(int(value) for value in body.candidate_thresholds))
+    if any(value<50 or value>95 for value in thresholds):raise HTTPException(400,'Candidate thresholds must be between 50 and 95')
+    base_threshold=int(storage.get_setting('paper_signal_threshold',settings.min_signal_score))
+    run={"created_at":datetime.now(timezone.utc).isoformat(),"baseline_threshold":base_threshold,
+         "candidates":[],"method":"single-timeframe chronological 5m backtest; fixed configured risk and bracket rules",
+         "status":"HISTORICAL_EVALUATION_ONLY","activation_allowed":False,
+         "note":"The current backtester does not reproduce the live 1H/15M/5M filter. Results are screening evidence only; Paper shadow validation and explicit Paper activation are still required."}
+    try:
+        for symbol in symbols:
+            df=market_cache.get(symbol)
+            if df is None or len(df)<300:df=await fetch_klines(symbol,'5m',500,market_base('PAPER'))
+            baseline=run_backtest(df,settings.starting_balance,risk['risk_per_trade'],risk['taker_fee_rate'],risk['leverage'],risk['sl_atr_multiplier'],risk['risk_reward'],base_threshold)
+            for threshold in thresholds:
+                candidate=run_backtest(df,settings.starting_balance,risk['risk_per_trade'],risk['taker_fee_rate'],risk['leverage'],risk['sl_atr_multiplier'],risk['risk_reward'],threshold)
+                enough=candidate['total_trades']>=30 and baseline['total_trades']>=30
+                drawdown_ok=candidate['max_drawdown_pct']<=baseline['max_drawdown_pct']
+                improves=(candidate['net_pnl']>baseline['net_pnl'] and candidate['profit_factor'] is not None and
+                          (baseline['profit_factor'] is None or candidate['profit_factor']>baseline['profit_factor']))
+                run['candidates'].append({"symbol":symbol,"threshold":threshold,"baseline":{"trades":baseline['total_trades'],"net_pnl":baseline['net_pnl'],"win_rate":baseline['win_rate'],"profit_factor":baseline['profit_factor'],"max_drawdown_pct":baseline['max_drawdown_pct']},
+                    "candidate":{"trades":candidate['total_trades'],"net_pnl":candidate['net_pnl'],"win_rate":candidate['win_rate'],"profit_factor":candidate['profit_factor'],"max_drawdown_pct":candidate['max_drawdown_pct']},
+                    "sample_sufficient":enough,"drawdown_within_baseline":drawdown_ok,"historical_improvement_observed":bool(enough and drawdown_ok and improves),
+                    "status":"NEEDS_PAPER_SHADOW" if enough and drawdown_ok and improves else "NOT_VALIDATED"})
+    except Exception as exc:
+        raise HTTPException(503,'Historical optimization could not complete with the available candle data') from exc
+    history=storage.get_setting('learning_optimization_history',[])
+    if not isinstance(history,list):history=[]
+    history.insert(0,run);storage.set_setting('learning_optimization_history',history[:100])
+    shadow=learning_shadow.get_state()
+    if shadow.get('status') not in {'SHADOWING','VALIDATED_PENDING_EXPLICIT_PAPER_ACTIVATION'}:
+        passed=[threshold for threshold in thresholds if sum(item['threshold']==threshold for item in run['candidates'])==len(symbols) and all(item.get('historical_improvement_observed') for item in run['candidates'] if item['threshold']==threshold)]
+        if passed:
+            selected=max(passed,key=lambda threshold:sum(item['candidate']['net_pnl']-item['baseline']['net_pnl'] for item in run['candidates'] if item['threshold']==threshold))
+            try:learning_shadow.start(selected,[item for item in run['candidates'] if item['threshold']==selected],base_threshold)
+            except ValueError:pass
+            run['paper_shadow_threshold']=selected
+            run['status']='HISTORICAL_SCREEN_PASSED_SHADOW_STARTED'
+            history[0]=run;storage.set_setting('learning_optimization_history',history[:100])
+    storage.log_bot_event(state['mode'],'LEARNING_OPTIMIZATION','Historical strategy threshold evaluation completed; no strategy was activated.',details={"candidate_count":len(run['candidates']),"status":run['status']})
+    return run
 @app.get('/api/vst/status')
 async def vst_status():
     return {"configured":vst.configured,"environment":"VST TESTNET","orders_enabled":settings.enable_vst_orders,

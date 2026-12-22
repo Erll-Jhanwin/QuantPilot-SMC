@@ -48,6 +48,7 @@ def build_position_plan(side, price, atr, equity, structural_stop=None, risk_bud
 class Position:
     id:int; symbol:str; side:str; entry:float; quantity:float; stop_loss:float; take_profit:float; opened_at:str
     entry_fee:float; risk_amount:float; expected_profit:float; expected_loss:float; entry_signal:str='multi-strategy'
+    entry_context:dict|None=None
 
 class PaperBroker:
     def __init__(self):
@@ -72,7 +73,7 @@ class PaperBroker:
     def unrealized(self,prices=None):
         prices=prices or {}; return sum(((prices.get(p.symbol,p.entry)-p.entry)*p.quantity*(1 if p.side=='LONG' else -1)) for p in self.positions)
     def equity(self,prices=None): return self.balance+self.unrealized(prices)
-    def open(self,symbol,side,price,atr,signal='multi-strategy',structural_stop=None):
+    def open(self,symbol,side,price,atr,signal='multi-strategy',structural_stop=None,entry_context=None):
         self._roll_day()
         if len(self.positions)>=settings.max_open_positions or any(p.symbol==symbol for p in self.positions): return None
         if self.trades_today >= settings.max_trades_per_day: return None
@@ -84,24 +85,28 @@ class PaperBroker:
         actual_risk=plan['risk_amount']; entry_fee=plan['entry_fee']
         expected_profit=plan['expected_profit']; expected_loss=plan['expected_loss']
         self.balance-=entry_fee
-        p=Position(self.next_id,symbol,side,price,qty,sl,tp,datetime.now(timezone.utc).isoformat(),entry_fee,actual_risk,expected_profit,expected_loss,signal)
+        p=Position(self.next_id,symbol,side,price,qty,sl,tp,datetime.now(timezone.utc).isoformat(),entry_fee,actual_risk,expected_profit,expected_loss,signal,entry_context)
         self.next_id+=1; self.trades_today+=1; self.positions.append(p); self.persist(); return asdict(p)
-    def close(self,p,price,reason):
+    def close(self,p,price,reason,exit_context=None):
         direction=1 if p.side=='LONG' else -1; gross=(price-p.entry)*p.quantity*direction
         exit_fee=price*p.quantity*settings.taker_fee_rate; net=gross-exit_fee-p.entry_fee
         self.balance+=gross-exit_fee; self.realized_today+=net; self.positions=[x for x in self.positions if x.id!=p.id]
         opened=datetime.fromisoformat(p.opened_at); closed=datetime.now(timezone.utc)
         t={**asdict(p),'exit':price,'exit_price':price,'gross_pnl':gross,'exit_fee':exit_fee,'net_pnl':net,'reason':reason,'closed_at':closed.isoformat(),'duration_seconds':(closed-opened).total_seconds()}
-        storage.save_trade(t); self.persist(); return t
-    def mark(self,symbol,high,low,close):
+        from . import learning
+        history=storage.get_learning_records(5000)
+        analysis=learning.analyze_closed_trade(t,p.entry_context or {},exit_context or {},history)
+        storage.record_learning_trade(t,p.entry_context or {},exit_context or {},analysis)
+        self.persist(); return t
+    def mark(self,symbol,high,low,close,exit_context=None):
         closed=[]
         for p in list(self.positions):
             if p.symbol!=symbol: continue
             if p.side=='LONG':
-                if low<=p.stop_loss: closed.append(self.close(p,p.stop_loss,'STOP_LOSS'))
-                elif high>=p.take_profit: closed.append(self.close(p,p.take_profit,'TAKE_PROFIT'))
+                if low<=p.stop_loss: closed.append(self.close(p,p.stop_loss,'STOP_LOSS',exit_context))
+                elif high>=p.take_profit: closed.append(self.close(p,p.take_profit,'TAKE_PROFIT',exit_context))
             else:
-                if high>=p.stop_loss: closed.append(self.close(p,p.stop_loss,'STOP_LOSS'))
-                elif low<=p.take_profit: closed.append(self.close(p,p.take_profit,'TAKE_PROFIT'))
+                if high>=p.stop_loss: closed.append(self.close(p,p.stop_loss,'STOP_LOSS',exit_context))
+                elif low<=p.take_profit: closed.append(self.close(p,p.take_profit,'TAKE_PROFIT',exit_context))
         return closed
 broker=PaperBroker()

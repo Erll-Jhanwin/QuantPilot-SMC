@@ -207,6 +207,13 @@ def init_db() -> None:
                 symbol TEXT, message TEXT NOT NULL, details TEXT NOT NULL DEFAULT '{}'
             )""")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_bot_events_id_desc ON bot_events (id DESC)")
+            cur.execute("""CREATE TABLE IF NOT EXISTS learning_records (
+                trade_id BIGINT PRIMARY KEY, environment TEXT NOT NULL, symbol TEXT NOT NULL,
+                side TEXT NOT NULL, outcome TEXT NOT NULL, net_pnl DOUBLE PRECISION NOT NULL,
+                regime TEXT NOT NULL, pattern_key TEXT NOT NULL, entry_context TEXT NOT NULL,
+                exit_context TEXT NOT NULL, analysis TEXT NOT NULL, created_at TEXT NOT NULL
+            )""")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_learning_records_created ON learning_records (created_at DESC)")
             cur.execute(
                 """CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
@@ -252,6 +259,12 @@ def init_db() -> None:
             environment TEXT NOT NULL, category TEXT NOT NULL, symbol TEXT,
             message TEXT NOT NULL, details TEXT NOT NULL DEFAULT '{}')""")
         c.execute("CREATE INDEX IF NOT EXISTS idx_bot_events_id_desc ON bot_events (id DESC)")
+        c.execute("""CREATE TABLE IF NOT EXISTS learning_records (
+            trade_id INTEGER PRIMARY KEY, environment TEXT NOT NULL, symbol TEXT NOT NULL,
+            side TEXT NOT NULL, outcome TEXT NOT NULL, net_pnl REAL NOT NULL,
+            regime TEXT NOT NULL, pattern_key TEXT NOT NULL, entry_context TEXT NOT NULL,
+            exit_context TEXT NOT NULL, analysis TEXT NOT NULL, created_at TEXT NOT NULL)""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_learning_records_created ON learning_records (created_at DESC)")
     _run_sqlite(target, _init_sqlite)
 
 
@@ -269,6 +282,91 @@ def save_trade(t: dict) -> None:
     cols = ",".join(TRADE_KEYS)
     placeholders = ",".join("?" for _ in TRADE_KEYS)
     _run_sqlite(target, lambda c: c.execute(f"INSERT OR REPLACE INTO trades ({cols}) VALUES ({placeholders})", values))
+
+
+def record_learning_trade(trade: dict, entry_context: dict, exit_context: dict, analysis: dict) -> bool:
+    """Persist a completed Paper trade and its learning record atomically and idempotently."""
+    now = trade.get("closed_at") or datetime.now(timezone.utc).isoformat()
+    context = entry_context or {}
+    regime = str(context.get("regime") or "UNKNOWN")
+    score = context.get("score", "NA")
+    setup = context.get("setup", "UNKNOWN")
+    pattern_key = f"PAPER|{trade.get('side', 'UNKNOWN')}|{regime}|{setup}|{score}"
+    values = [trade.get(k) for k in TRADE_KEYS]
+    backend, target = _resolve_backend()
+    encoded = (json.dumps(entry_context or {}, separators=(",", ":"), default=str),
+               json.dumps(exit_context or {}, separators=(",", ":"), default=str),
+               json.dumps(analysis or {}, separators=(",", ":"), default=str))
+    sample = (int(trade["id"]), "PAPER", str(trade.get("symbol", "")), str(trade.get("side", "UNKNOWN")),
+              "WIN" if float(trade.get("net_pnl", 0)) > 0 else "LOSS", float(trade.get("net_pnl", 0)),
+              regime, pattern_key, *encoded, now)
+    if backend == "postgres":
+        cols = ",".join(TRADE_KEYS)
+        marks = ",".join("%s" for _ in TRADE_KEYS)
+        trade_sql = f"INSERT INTO trades ({cols}) VALUES ({marks}) ON CONFLICT (id) DO NOTHING"
+        def _write(cur):
+            cur.execute(trade_sql, values)
+            cur.execute("""INSERT INTO learning_records
+                (trade_id,environment,symbol,side,outcome,net_pnl,regime,pattern_key,entry_context,exit_context,analysis,created_at)
+                VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(trade_id) DO NOTHING""", sample)
+            return cur.rowcount == 1
+        return _run_pg(_write)
+    cols = ",".join(TRADE_KEYS)
+    marks = ",".join("?" for _ in TRADE_KEYS)
+    def _write_sqlite(c):
+        c.execute(f"INSERT OR IGNORE INTO trades ({cols}) VALUES ({marks})", values)
+        cur = c.execute("""INSERT OR IGNORE INTO learning_records
+            (trade_id,environment,symbol,side,outcome,net_pnl,regime,pattern_key,entry_context,exit_context,analysis,created_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""", sample)
+        return cur.rowcount == 1
+    return _run_sqlite(target, _write_sqlite)
+
+
+def get_learning_records(limit: int = 1000) -> list[dict]:
+    bounded = max(1, min(int(limit), 5000))
+    backend, target = _resolve_backend()
+    if backend == "postgres":
+        def _query(cur):
+            cur.execute("SELECT * FROM learning_records ORDER BY created_at DESC, trade_id DESC LIMIT %s", (bounded,))
+            rows = list(cur.fetchall())
+            for row in rows:
+                for key in ("entry_context", "exit_context", "analysis"):
+                    if isinstance(row.get(key), str):
+                        try: row[key] = json.loads(row[key])
+                        except json.JSONDecodeError: row[key] = {}
+            return rows
+        return _run_pg(_query)
+    def _query_sqlite(c):
+        rows = [dict(row) for row in c.execute("SELECT * FROM learning_records ORDER BY created_at DESC, trade_id DESC LIMIT ?", (bounded,)).fetchall()]
+        for row in rows:
+            for key in ("entry_context", "exit_context", "analysis"):
+                try: row[key] = json.loads(row[key] or "{}")
+                except (json.JSONDecodeError, TypeError): row[key] = {}
+        return rows
+    return _run_sqlite(target, _query_sqlite)
+
+
+def record_exchange_learning_trade(trade_id: int, trade: dict, entry_context: dict, exit_context: dict, analysis: dict) -> bool:
+    """Persist one verified exchange round trip; exchange fills themselves never become labels."""
+    now = trade.get("closed_at") or datetime.now(timezone.utc).isoformat()
+    context = entry_context or {}
+    regime = str(context.get("regime") or "UNKNOWN")
+    score = context.get("score", "NA")
+    setup = context.get("setup", "UNKNOWN")
+    pattern_key = f"{trade.get('environment', 'UNKNOWN')}|{trade.get('side', 'UNKNOWN')}|{regime}|{setup}|{score}"
+    values = (int(trade_id), str(trade.get("environment", "UNKNOWN")), str(trade.get("symbol", "")),
+        str(trade.get("side", "UNKNOWN")), "WIN" if float(trade.get("net_pnl", 0)) > 0 else "LOSS",
+        float(trade.get("net_pnl", 0)), regime, pattern_key,
+        json.dumps(entry_context or {}, separators=(",", ":"), default=str),
+        json.dumps(exit_context or {}, separators=(",", ":"), default=str),
+        json.dumps(analysis or {}, separators=(",", ":"), default=str), now)
+    backend, target = _resolve_backend()
+    sql = """INSERT INTO learning_records
+        (trade_id,environment,symbol,side,outcome,net_pnl,regime,pattern_key,entry_context,exit_context,analysis,created_at)
+        VALUES({}) ON CONFLICT(trade_id) DO NOTHING"""
+    if backend == "postgres":
+        return _run_pg(lambda cur: (cur.execute(sql.format(",".join("%s" for _ in values)), values), cur.rowcount == 1)[1])
+    return _run_sqlite(target, lambda c: c.execute(sql.format(",".join("?" for _ in values)), values).rowcount == 1)
 
 
 def get_trades(limit: int = 500) -> list[dict]:

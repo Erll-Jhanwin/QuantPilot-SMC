@@ -18,6 +18,15 @@ def enrich(df: pd.DataFrame) -> pd.DataFrame:
     pc = c.shift(1)
     tr = pd.concat([(x.high-x.low).abs(), (x.high-pc).abs(), (x.low-pc).abs()], axis=1).max(axis=1)
     x['atr'] = tr.rolling(14, min_periods=14).mean()
+    delta = c.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False, min_periods=14).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False, min_periods=14).mean()
+    rs = gain / loss.replace(0, np.nan)
+    x['rsi14'] = 100 - (100 / (1 + rs))
+    x['rsi14'] = x['rsi14'].where(loss.ne(0), 100.0)
+    x['macd'] = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
+    x['macd_signal'] = x['macd'].ewm(span=9, adjust=False).mean()
+    x['macd_hist'] = x['macd'] - x['macd_signal']
     x['vol_sma20'] = x.volume.rolling(20, min_periods=5).mean()
     x['swing_high'] = x.high.shift(2).rolling(5, min_periods=5).max()
     x['swing_low'] = x.low.shift(2).rolling(5, min_periods=5).min()
@@ -150,7 +159,7 @@ def analyze_smc(df_1h: pd.DataFrame, df_15m: pd.DataFrame, df_5m: pd.DataFrame,
     }
 
 
-def analyze(df: pd.DataFrame) -> dict:
+def analyze(df: pd.DataFrame, min_score: int = 75) -> dict:
     """Single-timeframe SMC fallback for historical 5m backtests."""
     if len(df) < 230:
         return _empty('Need at least 230 candles for a stable 5m backtest')
@@ -172,5 +181,5 @@ def analyze(df: pd.DataFrame) -> dict:
     mandatory = (trend=='LONG' and sweep_l and disp_l and mss_l and fvg_l) if side=='LONG' else (trend=='SHORT' and sweep_s and disp_s and mss_s and fvg_s)
     entry=float(row.close); dist=max(float(row.atr)*1.2, entry*.0005)
     sl=entry-dist if side=='LONG' else entry+dist; tp=entry+dist*3 if side=='LONG' else entry-dist*3
-    sig=side if score>=75 and mandatory else 'HOLD'
+    sig=side if score>=min_score and mandatory else 'HOLD'
     return {'signal':sig,'candidate':side,'score':int(score),'votes':{},'confirmations':sum([sweep_l or sweep_s,mss_l or mss_s,disp_l or disp_s,fvg_l or fvg_s]),'price':entry,'atr':float(row.atr),'entry':entry,'stop_loss':sl,'take_profit':tp,'candle_time':int(row.time),'reason':f'Single-timeframe SMC: {score}%; mandatory={mandatory}'}

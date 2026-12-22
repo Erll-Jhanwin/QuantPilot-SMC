@@ -535,6 +535,7 @@ def test_manual_exchange_order_pipeline_uses_only_selected_client_without_real_r
     monkeypatch.setattr(main.storage, "reserve_exchange_order", lambda *_args: True)
     monkeypatch.setattr(main.storage, "get_setting", lambda _key, default=None: default)
     monkeypatch.setattr(main.storage, "set_setting", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(main.storage, "log_bot_event", lambda *_args, **_kwargs: None)
     body_args = {"symbol": "BTC-USDT", "side": "LONG", "quantity": 0.01, "stop_loss": 90.0, "take_profit": 130.0}
     if mode == "DEMO":
         body = main.VSTOrder(**body_args, confirm_demo_order=True)
@@ -664,6 +665,7 @@ def test_exchange_snapshot_keeps_demo_and_live_account_data_separate(monkeypatch
     saved={}
     monkeypatch.setattr(main.storage,"get_setting",lambda key,default=None:saved.get(key,default))
     monkeypatch.setattr(main.storage,"set_setting",lambda key,value:saved.__setitem__(key,value))
+    monkeypatch.setattr(main.storage,"log_bot_event",lambda *_args,**_kwargs:None)
 
     async def run():
         demo = await main.exchange_snapshot("DEMO", force=True)
@@ -696,6 +698,12 @@ def test_strategy_order_uses_only_selected_exchange_client(monkeypatch, mode):
         def __init__(self):
             self.orders = []
 
+        async def position_mode(self): return {"dualSidePosition": True}
+
+        async def validate_market_order(self, _symbol, _side, _position_side, quantity, stop, target, _price):
+            self.stop_loss, self.take_profit = stop, target
+            return quantity, stop, target
+
         async def place_market_order(self, *args, **kwargs):
             self.orders.append((args, kwargs))
             return {"orderId": "entry-1"}
@@ -717,17 +725,26 @@ def test_strategy_order_uses_only_selected_exchange_client(monkeypatch, mode):
          "positions":[{"symbol":"BTC-USDT","side":"LONG","positionSide":"LONG","positionAmt":"0.9","positionId":"p1"}],
          "trades":[],"orders":[],"open_orders":[{"symbol":"BTC-USDT","type":"STOP_MARKET"},{"symbol":"BTC-USDT","type":"TAKE_PROFIT_MARKET"}]},
     ]
-    monkeypatch.setattr(main, "exchange_snapshot", lambda *_args, **_kwargs: asyncio.sleep(0, result=snapshots.pop(0)))
+    async def fake_snapshot(*_args, **_kwargs):
+        snapshot = snapshots.pop(0)
+        if snapshot["positions"]:
+            snapshot["open_orders"] = [
+                {"symbol":"BTC-USDT","positionSide":"LONG","status":"NEW","type":"STOP_MARKET","stopPrice":client.stop_loss},
+                {"symbol":"BTC-USDT","positionSide":"LONG","status":"NEW","type":"TAKE_PROFIT_MARKET","stopPrice":client.take_profit},
+            ]
+        return snapshot
+    monkeypatch.setattr(main, "exchange_snapshot", fake_snapshot)
     monkeypatch.setattr(main, "fetch_klines", lambda *_args, **_kwargs: asyncio.sleep(0, result=__import__("pandas").DataFrame([{"close":100.0}])))
     monkeypatch.setattr(main.storage, "get_setting", lambda _key, default=None: default)
     monkeypatch.setattr(main.storage, "set_setting", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(main.storage, "log_bot_event", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(main.storage, "reserve_strategy_entry", lambda *_args: True)
     monkeypatch.setitem(main.state, "safety_halt", False)
     assert asyncio.run(main.execute_strategy_order("BTC-USDT", {"signal":"LONG","atr":1.0,"stop_loss":99.0}, mode))
     assert len(client.orders) == 1
     assert client.orders[0][0][0] == "BTC-USDT"
     assert client.orders[0][1]["client_order_id"].startswith("qp")
-    plan = main.build_position_plan("LONG",100,1,1000,99,risk_budget=1,target_profit_cash=3,max_quantity=50)
+    plan = main.build_position_plan("LONG",100,1,1000,99,risk_budget=1000*main.risk["risk_per_trade"],max_quantity=1000*main.risk["leverage"]/100)
     assert client.orders[0][0][3] == pytest.approx(plan["quantity"])
     assert client.orders[0][0][4] == pytest.approx(plan["stop_loss"])
     assert client.orders[0][0][5] == pytest.approx(plan["take_profit"])
@@ -761,6 +778,9 @@ def test_bingx_nested_order_response_is_unwrapped_for_fill_confirmation():
 
 def test_strategy_order_stays_enabled_and_pauses_on_uncertain_fill(monkeypatch):
     class FakeClient:
+        async def position_mode(self): return {"dualSidePosition": True}
+        async def validate_market_order(self, _symbol, _side, _position_side, quantity, stop, target, _price):
+            return quantity, stop, target
         async def test_market_order(self, *_args, **_kwargs): return {"validated":True}
         async def place_market_order(self, *_args, **kwargs):
             kwargs["before_submit"]()
@@ -776,6 +796,7 @@ def test_strategy_order_stays_enabled_and_pauses_on_uncertain_fill(monkeypatch):
     saved={}
     monkeypatch.setattr(main.storage,"get_setting",lambda key,default=None:saved.get(key,default))
     monkeypatch.setattr(main.storage,"set_setting",lambda key,value:saved.__setitem__(key,value))
+    monkeypatch.setattr(main.storage,"log_bot_event",lambda *_args,**_kwargs:None)
     monkeypatch.setattr(main.storage,"reserve_strategy_entry",lambda *_args:True)
     with pytest.raises(BingXAPIError,match="not confirmed filled"):
         asyncio.run(main.execute_strategy_order("BTC-USDT",{"signal":"LONG","atr":1,"stop_loss":99,"candle_time":"one-candle"},"DEMO"))
@@ -789,6 +810,7 @@ def test_transient_account_failure_keeps_bot_running_and_blocks_entries(monkeypa
     monkeypatch.setitem(main.state,"running",True)
     monkeypatch.setitem(main.state,"bot_environment","DEMO")
     monkeypatch.setitem(main.state,"safety_halt",False)
+    monkeypatch.setattr(main.storage,"log_bot_event",lambda *_args,**_kwargs:None)
     async def fail_snapshot(*_args,**_kwargs):raise HTTPException(502,"BingX VST request failed (code 109500)")
     monkeypatch.setattr(main,"exchange_snapshot",fail_snapshot)
     monkeypatch.setattr(main,"fetch_klines",lambda *_args,**_kwargs:asyncio.sleep(0,result=__import__("pandas").DataFrame([{"close":100.0}])))
@@ -820,14 +842,18 @@ def test_uncertain_order_reconciliation_only_unpauses_after_terminal_status(monk
 
 def test_strategy_order_does_not_retry_same_candle(monkeypatch):
     monkeypatch.setitem(main.state,"safety_halt",False)
+    monkeypatch.setattr(main.storage,"log_bot_event",lambda *_args,**_kwargs:None)
     monkeypatch.setitem(main.last_entry_candle,"DEMO:BTC-USDT","same-candle")
     assert asyncio.run(main.execute_strategy_order("BTC-USDT",{"signal":"LONG","atr":1,"stop_loss":99,"candle_time":"same-candle"},"DEMO")) is False
 
 
 def test_live_bot_start_requires_funded_exchange_account(monkeypatch):
     monkeypatch.setitem(main.state,"mode","LIVE");monkeypatch.setitem(main.state,"running",False)
+    monkeypatch.setitem(main.state,"bot_environment","DEMO")
+    monkeypatch.setitem(main.state,"bot_states",{mode:{"status":"STOPPED","error":None} for mode in main.BOT_ENVIRONMENTS})
     monkeypatch.setattr(main.settings,"enable_live_trading",True)
     monkeypatch.setattr(main,"exchange_snapshot",lambda *_args,**_kwargs:asyncio.sleep(0,result={"equity":0,"available_margin":0,"orders":[],"trades":[],"positions":[],"asset":"USDT"}))
+    monkeypatch.setattr(main.storage,"log_bot_event",lambda *_args,**_kwargs:None)
     with pytest.raises(HTTPException,match="positive BingX equity and available margin") as error:
         asyncio.run(main.start_bot(main.BotStart(confirm_live_bot=True)))
     assert error.value.status_code==403
@@ -885,6 +911,7 @@ def test_bot_start_stop_status_persists_and_environment_switch_is_blocked(monkey
     monkeypatch.setattr(main, "get_risk", fake_risk)
     monkeypatch.setattr(main, "broadcast", lambda: asyncio.sleep(0))
     monkeypatch.setattr(main.storage, "set_setting", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(main.storage, "log_bot_event", lambda *_args, **_kwargs: None)
 
     async def flow():
         started = await main.start_bot(main.BotStart())
@@ -927,6 +954,7 @@ def test_paper_cycle_opens_simulation_without_exchange_clients(monkeypatch):
     monkeypatch.setattr(main.broker, "mark", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(main.storage, "reserve_strategy_entry", lambda *_args: True)
     monkeypatch.setattr(main.storage, "set_setting", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(main.storage, "log_bot_event", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(main.storage, "save_equity", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(main, "broadcast", fake_broadcast)
 

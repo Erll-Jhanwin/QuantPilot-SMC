@@ -2,7 +2,7 @@ import pandas as pd
 from .strategy import analyze
 from .config import settings
 
-def run_backtest(df, starting_balance=settings.starting_balance, risk_pct=settings.risk_per_trade, fee_rate=settings.taker_fee_rate, leverage=settings.leverage, sl_atr_multiplier=settings.sl_atr_multiplier, risk_reward=settings.risk_reward):
+def run_backtest(df, starting_balance=settings.starting_balance, risk_pct=settings.risk_per_trade, fee_rate=settings.taker_fee_rate, leverage=settings.leverage, sl_atr_multiplier=settings.sl_atr_multiplier, risk_reward=settings.risk_reward, min_score=75):
     balance=float(starting_balance); equity=[{"time":int(df.iloc[0].time),"equity":balance}]; trades=[]; position=None; trades_by_day={}
     # Walk forward; strategy function only reads closed candles, so pass the data available at each step.
     for i in range(225,len(df)):
@@ -21,7 +21,7 @@ def run_backtest(df, starting_balance=settings.starting_balance, risk_pct=settin
                 exit_fee=exit_price*p['qty']*fee_rate; net=gross-exit_fee-p['entry_fee']; balance+=gross-exit_fee
                 trades.append({"symbol":p['symbol'],"side":p['side'],"entry":p['entry'],"exit":exit_price,"quantity":p['qty'],"net_pnl":net,"reason":hit,"opened_at":p['time']}); position=None
         if not position:
-            sig=analyze(window)
+            sig=analyze(window,min_score=min_score)
             day_key=str(pd.to_datetime(int(row.time),unit='ms',utc=True).date())
             if sig.get('signal') in ('LONG','SHORT') and sig.get('atr') and trades_by_day.get(day_key,0)<settings.max_trades_per_day:
                 entry=float(row.close); stop=sl_atr_multiplier*float(sig['atr']); direction=1 if sig['signal']=='LONG' else -1

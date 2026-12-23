@@ -948,11 +948,13 @@ def test_paper_cycle_opens_simulation_without_exchange_clients(monkeypatch):
     monkeypatch.setitem(main.state, "running", True)
     monkeypatch.setitem(main.state, "bot_environment", "PAPER")
     monkeypatch.setattr(main, "fetch_klines", lambda *_args, **_kwargs: asyncio.sleep(0, result=frame))
+    monkeypatch.setattr(main, "fetch_market_context", lambda *_args, **_kwargs: asyncio.sleep(0, result={"fresh":False,"order_flow":{},"derivatives":{}}))
     monkeypatch.setattr(main, "analyze_smc", lambda *_args, **_kwargs: {"signal":"LONG","price":100.0,"atr":1.0,"candle_time":"paper-candle"})
     monkeypatch.setattr(main, "environment_client", forbidden_exchange_client)
     monkeypatch.setattr(main.broker, "open", lambda *args, **kwargs: opened.append((args, kwargs)) or {"id":1})
     monkeypatch.setattr(main.broker, "mark", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(main.storage, "reserve_strategy_entry", lambda *_args: True)
+    monkeypatch.setattr(main.storage, "get_setting", lambda _key, default=None: default)
     monkeypatch.setattr(main.storage, "set_setting", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(main.storage, "log_bot_event", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(main.storage, "save_equity", lambda *_args, **_kwargs: None)
@@ -961,6 +963,58 @@ def test_paper_cycle_opens_simulation_without_exchange_clients(monkeypatch):
     asyncio.run(main.cycle("PAPER"))
     assert len(opened) == 1
     assert opened[0][0][:3] == ("BTC-USDT", "LONG", 100.0)
+
+
+def test_paper_cycle_isolates_pair_errors_and_records_traceback(monkeypatch, caplog):
+    import pandas as pd
+
+    symbols = ["FILL-USDT", "ATOM-USDT", "OP-USDT", "ARB-USDT"]
+    frame = pd.DataFrame([
+        {"time":i * 300_000,"open":100.0+i,"high":102.0+i,"low":99.0+i,"close":101.0+i,"volume":25.0}
+        for i in range(5)
+    ])
+    audit = []
+    decisions = []
+
+    async def context_for(symbol, *_args, **_kwargs):
+        if symbol == "ATOM-USDT":
+            raise UnboundLocalError("reproduced nested sentiment cache failure")
+        return {"symbol":symbol,"fresh":False,"order_flow":{},"derivatives":{}}
+
+    def analyze_for_symbol(_h, _m, five_minute, _threshold, _rr, context):
+        decisions.append(context["symbol"])
+        return {"signal":"HOLD","price":float(five_minute.iloc[-1].close),"atr":1.0,"candle_time":"closed-candle"}
+
+    async def no_op(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(main,"SYMBOLS",symbols)
+    monkeypatch.setitem(main.state,"mode","PAPER")
+    monkeypatch.setitem(main.state,"running",True)
+    monkeypatch.setitem(main.state,"bot_environment","PAPER")
+    monkeypatch.setitem(main.state,"signals",{})
+    monkeypatch.setitem(main.state,"errors",[])
+    monkeypatch.setattr(main,"fetch_klines",lambda *_args,**_kwargs:asyncio.sleep(0,result=frame))
+    monkeypatch.setattr(main,"fetch_market_context",context_for)
+    monkeypatch.setattr(main,"analyze_smc",analyze_for_symbol)
+    monkeypatch.setattr(main.broker,"mark",lambda *_args,**_kwargs:[])
+    monkeypatch.setattr(main.broker,"equity",lambda *_args,**_kwargs:100.0)
+    monkeypatch.setattr(main.broker,"unrealized",lambda *_args,**_kwargs:0.0)
+    monkeypatch.setattr(main.storage,"get_setting",lambda _key,default=None:default)
+    monkeypatch.setattr(main.storage,"save_equity",lambda *_args,**_kwargs:None)
+    monkeypatch.setattr(main.storage,"log_bot_event",lambda environment,category,message,symbol=None,details=None:audit.append({"environment":environment,"category":category,"message":message,"symbol":symbol,"details":details}))
+    monkeypatch.setattr(main,"broadcast",no_op)
+
+    asyncio.run(main.cycle("PAPER"))
+
+    assert decisions == ["FILL-USDT", "OP-USDT", "ARB-USDT"]
+    assert set(main.state["signals"]) == {"FILL-USDT", "OP-USDT", "ARB-USDT"}
+    failure = next(event for event in audit if event["category"] == "DECISION_ERROR")
+    assert failure["symbol"] == "ATOM-USDT"
+    assert failure["details"]["exception_type"] == "UnboundLocalError"
+    assert failure["details"]["function"] == "context_for"
+    assert "reproduced nested sentiment cache failure" in failure["details"]["traceback"]
+    assert "symbol=ATOM-USDT" in caplog.text
 
 
 def test_live_order_endpoint_fails_closed_without_live_enable(monkeypatch):

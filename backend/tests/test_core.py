@@ -58,6 +58,7 @@ def test_smc_engine_uses_multi_timeframe_and_returns_structured_hold():
             'close':close,'volume':rng.uniform(10,100,n)})
     result = analyze_smc(candles(260,3600000), candles(260,900000), candles(300,300000))
     assert result['signal'] in {'LONG','SHORT','HOLD'}
+    assert result['signal'] == 'HOLD'  # Missing order-flow context must fail closed.
     assert 0 <= result['score'] <= 100
     assert result['timeframes'] == {'trend':'1h','setup':'15m','entry':'5m'}
     assert 'mandatory_conditions_met' in result

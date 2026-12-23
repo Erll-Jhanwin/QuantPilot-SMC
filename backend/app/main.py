@@ -1,4 +1,4 @@
-import asyncio, hashlib, hmac, json, math, secrets
+import asyncio, hashlib, hmac, json, logging, math, secrets, traceback
 from datetime import datetime, timezone, date
 from contextlib import asynccontextmanager
 from typing import Literal
@@ -30,6 +30,7 @@ cycle_lock=asyncio.Lock()
 exchange_order_lock=asyncio.Lock()
 LIVE_DAILY_TRADE_LIMIT=10
 risk={"risk_per_trade":settings.risk_per_trade,"max_open_positions":settings.max_open_positions,"daily_loss_limit":settings.daily_loss_limit,"leverage":settings.leverage,"sl_atr_multiplier":settings.sl_atr_multiplier,"risk_reward":settings.risk_reward,"taker_fee_rate":settings.taker_fee_rate,"max_trades_per_day":settings.max_trades_per_day,"min_signal_score":settings.min_signal_score}
+logger=logging.getLogger(__name__)
 
 def audit_event(mode:str,category:str,message:str,symbol:str|None=None,details:dict|None=None):
     try: storage.log_bot_event(mode,category,message,symbol,details)
@@ -756,9 +757,11 @@ async def cycle(active_mode:str|None=None,allow_trading:bool=True):
                         shadow_base=analyze_smc(df_1h,df_15m,df_5m,int(shadow['baseline_threshold']),risk['risk_reward'],market_context)
                         shadow_candidate=analyze_smc(df_1h,df_15m,df_5m,int(shadow['candidate_threshold']),risk['risk_reward'],market_context)
                         learning_shadow.on_closed_candle(symbol,int(closed.time),shadow_base,shadow_candidate,float(closed.high),float(closed.low),float(closed.close))
-                except Exception:
+                except Exception as exc:
                     # Shadow evaluation is isolated from the Paper execution path.
-                    pass
+                    logger.exception("Paper shadow evaluation failed for symbol=%s",symbol)
+                    try: storage.log_bot_event('PAPER','SHADOW_ERROR',f"Paper shadow evaluation failed: {type(exc).__name__}: {exc}"[:500],symbol,{'exception_type':type(exc).__name__,'function':'cycle.shadow_evaluation','traceback':traceback.format_exc()[-12000:]})
+                    except Exception: logger.exception("Could not persist Paper shadow error for symbol=%s",symbol)
             if allow_trading and execution_ready and state['running'] and state.get('bot_environment')==active_mode and state['mode']==active_mode and signal.get('signal') in ('LONG','SHORT'):
                 entry_key=f"{active_mode}:{symbol}"
                 candle_key=signal.get('candle_time')
@@ -772,11 +775,18 @@ async def cycle(active_mode:str|None=None,allow_trading:bool=True):
                         last_entry_candle[entry_key]=candle_key
                         storage.set_setting(f"last_entry_{active_mode}_{symbol}",candle_key)
         except Exception as exc:
-            detail=exc.detail if isinstance(exc,HTTPException) else str(exc) if isinstance(exc,BingXAPIError) else f"Unexpected {type(exc).__name__}; details suppressed."
-            state['errors'].append(f"{symbol}: {detail}"); state['errors']=state['errors'][-40:]
-            if bot_active:
-                try: storage.log_bot_event(active_mode,'DECISION_ERROR',f'Automated scan or execution decision failed: {detail}',symbol)
-                except Exception: pass
+            frames=traceback.extract_tb(exc.__traceback__)
+            failing_function=frames[-1].name if frames else 'cycle'
+            detail=exc.detail if isinstance(exc,HTTPException) else str(exc)
+            message=f"Automated scan or execution decision failed in {failing_function}: {type(exc).__name__}: {detail}"
+            logger.exception("Automated scan or execution decision failed mode=%s symbol=%s function=%s",active_mode,symbol,failing_function)
+            state['errors'].append(f"{symbol}: {message}"); state['errors']=state['errors'][-40:]
+            try:
+                storage.log_bot_event(active_mode,'DECISION_ERROR',message[:500],symbol,{
+                    'exception_type':type(exc).__name__,'function':failing_function,
+                    'traceback':traceback.format_exc()[-12000:]})
+            except Exception:
+                logger.exception("Could not persist automated decision error mode=%s symbol=%s",active_mode,symbol)
             if ext_mode and uncertain_orders(ext_mode):execution_ready=False
     state['last_cycle']=datetime.now(timezone.utc).isoformat()
     if active_mode=='PAPER': storage.save_equity(broker.balance,broker.equity(prices),broker.unrealized(prices))
@@ -795,8 +805,17 @@ async def runner(mode:str):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            detail=exc.detail if isinstance(exc,HTTPException) else str(exc) if isinstance(exc,BingXAPIError) else f"Unexpected {type(exc).__name__}; details suppressed."
+            frames=traceback.extract_tb(exc.__traceback__)
+            failing_function=frames[-1].name if frames else 'runner'
+            detail=exc.detail if isinstance(exc,HTTPException) else str(exc)
             message=f"Bot cycle: {detail}"
+            logger.exception("Automated runner failed mode=%s function=%s",mode,failing_function)
+            try:
+                storage.log_bot_event(mode,'CYCLE_ERROR',f"Automated runner failed in {failing_function}: {type(exc).__name__}: {detail}"[:500],details={
+                    'exception_type':type(exc).__name__,'function':failing_function,
+                    'traceback':traceback.format_exc()[-12000:]})
+            except Exception:
+                logger.exception("Could not persist automated runner failure mode=%s",mode)
             state['errors'].append(message)
             state['errors']=state['errors'][-40:]
             halt_automated_trading(message,mode)

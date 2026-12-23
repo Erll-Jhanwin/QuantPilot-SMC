@@ -161,3 +161,84 @@ def test_market_cache_is_isolated_by_bingx_environment():
             await market.close_client()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("symbol", ["FILL-USDT", "ATOM-USDT", "OP-USDT", "ARB-USDT"])
+def test_fetch_market_context_caches_sentiment_without_scope_error(symbol):
+    market._context_cache.clear()
+    market._sentiment_cache = None
+    now_ms = int(time.time() * 1000)
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        symbol = request.url.params.get("symbol", "BTC-USDT")
+        if request.url.path.endswith("/depth"):
+            data = {"T": now_ms, "bids": [["100", "10"]], "asks": [["101", "5"]]}
+        elif request.url.path.endswith("/trades"):
+            data = [{"time": now_ms - i * 1000, "qty": "1", "isBuyerMaker": i % 2 == 0}
+                    for i in range(30)]
+        elif request.url.path.endswith("/premiumIndex"):
+            data = {"symbol": symbol, "lastFundingRate": "0.0001"}
+        elif request.url.path.endswith("/openInterest"):
+            data = {"symbol": symbol, "openInterest": "100"}
+        elif request.url.host == "api.alternative.me":
+            return httpx.Response(200, json={"data": [{"value": "50", "value_classification": "Neutral",
+                                                       "timestamp": str(int(time.time()))}]})
+        else:
+            return httpx.Response(404)
+        return httpx.Response(200, json={"code": 0, "data": data})
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        market._clients[loop] = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            context = await market.fetch_market_context(symbol)
+            assert context["fresh"] is True
+            assert context["global_sentiment"]["value"] == 50
+            assert context["order_flow"]["sample_count"] == 30
+            assert calls.count("/fng/") == 1
+        finally:
+            await market.close_client()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["missing_depth", "stale_depth", "stale_trades", "invalid_interest"])
+def test_fetch_market_context_returns_unavailable_for_bad_market_data(failure):
+    market._context_cache.clear()
+    market._sentiment_cache = None
+    now_ms = int(time.time() * 1000)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        symbol = request.url.params.get("symbol", "BTC-USDT")
+        if request.url.host == "api.alternative.me":
+            return httpx.Response(200, json={"data": [{"value": "50", "timestamp": str(int(time.time()))}]})
+        if request.url.path.endswith("/depth"):
+            if failure == "missing_depth":
+                data = None
+            else:
+                data = {"T": now_ms - (120_000 if failure == "stale_depth" else 0),
+                        "bids": [["100", "10"]], "asks": [["101", "5"]]}
+        elif request.url.path.endswith("/trades"):
+            age = 10 * 60 * 1000 if failure == "stale_trades" else 1000
+            data = [{"time": now_ms - age - i * 1000, "qty": "1", "isBuyerMaker": i % 2 == 0}
+                    for i in range(30)]
+        elif request.url.path.endswith("/premiumIndex"):
+            data = {"symbol": symbol, "lastFundingRate": "0.0001"}
+        elif request.url.path.endswith("/openInterest"):
+            data = {"symbol": symbol, "openInterest": "not-a-number" if failure == "invalid_interest" else "100"}
+        else:
+            return httpx.Response(404)
+        return httpx.Response(200, json={"code": 0, "data": data})
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        market._clients[loop] = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            context = await market.fetch_market_context("ATOM-USDT")
+            assert context["fresh"] is False
+        finally:
+            await market.close_client()
+
+    asyncio.run(run())

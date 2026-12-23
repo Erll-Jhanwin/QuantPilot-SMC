@@ -212,7 +212,6 @@ async def fetch_market_context(symbol: str, base_url: str = BASE_URL) -> dict:
             raise RuntimeError("Market context endpoint returned an invalid response")
         return payload.get("data")
 
-    global _sentiment_cache
     loop = asyncio.get_running_loop()
     sentiment_lock = _sentiment_locks.get(loop)
     if sentiment_lock is None:
@@ -220,6 +219,7 @@ async def fetch_market_context(symbol: str, base_url: str = BASE_URL) -> dict:
         _sentiment_locks[loop] = sentiment_lock
 
     async def fetch_sentiment() -> dict:
+        global _sentiment_cache
         async with sentiment_lock:
             cached_sentiment = _sentiment_cache
             if cached_sentiment is not None and time.monotonic() - cached_sentiment[0] < 900:

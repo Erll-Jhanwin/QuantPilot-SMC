@@ -38,3 +38,5 @@
 
 .trade-history-metrics{grid-template-columns:repeat(3,minmax(0,1fr))}
 @media(max-width:760px){.trade-history-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+.audit-debug{margin-top:6px}.audit-debug summary{cursor:pointer;color:var(--muted);font-size:10px}.audit-debug pre{max-height:280px;overflow:auto;margin:7px 0 0;padding:9px;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--surface-2);color:var(--ink);font-size:10px;line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere}

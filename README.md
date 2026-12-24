@@ -150,6 +150,11 @@ The bot is paper-only by default. Do not set exchange credentials unless you are
 | GET | `/api/health` | Health and safety mode |
 | GET | `/api/status` | Account, signals, positions, trades |
 | GET | `/api/market` | Latest cached 5M candles and indicators |
+| GET | `/api/coingecko/markets` | CoinGecko market rankings and USD market metrics |
+| GET | `/api/coingecko/search` | Search CoinGecko assets by name or symbol |
+| GET | `/api/coingecko/coins/{coin_id}` | Coin details and reported market data |
+| GET | `/api/coingecko/coins/{coin_id}/history` | Historical prices, market cap, and volume |
+| GET | `/api/coingecko/status` | Key configuration and refresh interval |
 | GET | `/api/strategy` | Strategy definitions and current signals |
 | GET/PUT | `/api/risk` | Read/update risk controls |
 | POST | `/api/bot/start` | Start paper scanner |
@@ -167,7 +172,9 @@ The backtest is a historical approximation, not an exchange fill simulator. The 
 
 ## News and token fundamentals
 
-The Paper scanner can archive timestamped CoinDesk RSS sentiment and CoinGecko market/project snapshots alongside each closed 5M decision. Set `COINGECKO_API_KEY` to a CoinGecko Demo API key for fundamentals; without it, news remains available and fundamentals fail closed as unavailable. Settings exposes independent Paper shadow switches; they never modify executed trades. Missing, stale, or future-dated data cannot affect a shadow decision. Both filters are hard-disabled for Demo and Live. `GET /api/intelligence` reports configuration and archive size, `GET /api/intelligence/shadow` reports Paper shadow outcomes, and `POST /api/intelligence/replay` compares baseline, news-only, fundamentals-only, and combined variants from the point-in-time archive. Replay checks publication and observation timestamps again and resolves hypothetical exits from later archived candles with stop-first collision handling.
+The CoinGecko Markets page displays actual USD prices, market caps, 24-hour volume and movement, market-cap rankings, coin details, and 1/7/30/90/365-day price history. Search is debounced and coin details/history load when selected. Market data refreshes every 60 seconds. The backend keeps keys server-side, caches market responses for 60 seconds, search for 5 minutes, details for 15 minutes, and history for 5 minutes; each backend process caps upstream traffic at 80 calls per minute and serves cached data for up to 30 minutes during upstream errors or rate limits.
+
+The Paper scanner also archives timestamped CoinDesk RSS sentiment and CoinGecko market snapshots alongside each closed 5M decision. Set `COINGECKO_API_KEY` to a CoinGecko Demo API key for fundamentals; without it, news remains available and fundamentals fail closed as unavailable. Settings exposes independent Paper shadow switches; they never modify executed trades. Missing, stale, or future-dated data cannot affect a shadow decision. Both filters are hard-disabled for Demo and Live. `GET /api/intelligence` reports configuration and archive size, `GET /api/intelligence/shadow` reports Paper shadow outcomes, and `POST /api/intelligence/replay` compares baseline, news-only, fundamentals-only, and combined variants from the point-in-time archive. Replay checks publication and observation timestamps again and resolves hypothetical exits from later archived candles with stop-first collision handling.
 
 Replay requires at least 30 days and 100 closed trades in both baseline and combined variants before its explicit screening criteria can pass. That result remains a review gate and does not enable Live filters. The replay uses the strategy's saved entry/stop/target levels, fees, risk/leverage sizing, open-position cap, daily trade cap, and daily loss block. It does not model funding, slippage, liquidation, or the exchange's complete intrabar execution behavior. Stop-loss exits are reported only as a false-signal proxy. Fresh archives begin when Paper scans run; current external data is never backfilled into earlier decisions.
 

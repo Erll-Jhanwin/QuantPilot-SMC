@@ -10,14 +10,13 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
 import httpx
-from .config import settings
+from . import coingecko
 
 logger = logging.getLogger(__name__)
 NEWS_URL = "https://www.coindesk.com/arc/outboundfeeds/rss/"
-COINGECKO_URL = "https://api.coingecko.com/api/v3"
 POSITIVE = {"adoption", "approve", "approved", "bullish", "partnership", "launch", "record", "growth", "upgrade", "surge", "wins"}
 NEGATIVE = {"ban", "bearish", "exploit", "hack", "lawsuit", "probe", "reject", "crash", "drop", "fraud", "breach", "outage"}
-IDS = {"BTC": "bitcoin", "ETH": "ethereum", "SOL": "solana", "XRP": "ripple", "BNB": "binancecoin", "DOGE": "dogecoin", "ADA": "cardano", "AVAX": "avalanche-2", "LINK": "chainlink", "DOT": "polkadot", "LTC": "litecoin", "BCH": "bitcoin-cash", "TRX": "tron", "SUI": "sui", "APT": "aptos", "NEAR": "near", "ARB": "arbitrum", "OP": "optimism", "ATOM": "cosmos", "FIL": "filecoin"}
+IDS = coingecko.COIN_IDS
 _cache: dict[str, tuple[float, dict]] = {}
 _TTL = 300
 _MAX_AGE = 1800
@@ -45,7 +44,7 @@ def _symbol_match(title: str, symbol: str) -> bool:
 
 
 async def fetch_intelligence(symbol: str) -> dict:
-    """Fetch cached public data. Any partial failure is explicitly unavailable."""
+    """Fetch shared CoinGecko market data and cached public news."""
     now = time.time()
     cached = _cache.get(symbol)
     if cached and now - cached[0] <= _TTL:
@@ -53,15 +52,13 @@ async def fetch_intelligence(symbol: str) -> dict:
     result = {"symbol": symbol, "observed_at": int(now * 1000), "news": {"available": False, "sentiment": "unavailable", "score": None, "items": []}, "fundamentals": {"available": False, "fresh": False, "reason": "api_key_not_configured"}}
     base = symbol.split("-", 1)[0].upper()
     try:
-        headers = {"User-Agent": "QuantPilot/2.2"}
-        api_key = settings.coingecko_api_key.get_secret_value().strip()
-        if api_key: headers["x-cg-demo-api-key"] = api_key
-        async with httpx.AsyncClient(timeout=8, headers=headers) as client:
-            news_task = client.get(NEWS_URL)
-            coin_id = IDS.get(base)
-            fundamentals_task = client.get(f"{COINGECKO_URL}/coins/{coin_id}", params={"localization": "false", "tickers": "false", "market_data": "true", "community_data": "false", "developer_data": "false"}) if coin_id and api_key else None
-            tasks = [news_task] + ([fundamentals_task] if fundamentals_task else [])
-            responses = await asyncio.gather(*tasks, return_exceptions=True)
+        async def fetch_news():
+            async with httpx.AsyncClient(timeout=8, headers={"User-Agent": "QuantPilot/2.2"}) as client:
+                return await client.get(NEWS_URL)
+
+        news_task = fetch_news()
+        market_task = coingecko.supported_market_snapshot() if coingecko.configured() and base in IDS else None
+        responses = await asyncio.gather(news_task, market_task, return_exceptions=True) if market_task else [*(await asyncio.gather(news_task, return_exceptions=True)), None]
         news_response = responses[0]
         if not isinstance(news_response, Exception):
             try:
@@ -81,24 +78,22 @@ async def fetch_intelligence(symbol: str) -> dict:
                 result["news"] = {"available": True, "sentiment": "positive" if score > 0 else "negative" if score < 0 else "neutral", "score": round(score, 3), "items": items, "source": "CoinDesk RSS", "fresh": True}
             except (httpx.HTTPError, ET.ParseError, ValueError, TypeError) as exc:
                 result["news"]["reason"] = type(exc).__name__
-        if len(responses) > 1 and not isinstance(responses[1], Exception):
+        if len(responses) > 1 and isinstance(responses[1], tuple):
             try:
-                responses[1].raise_for_status()
-                data = responses[1].json()
-                md = data.get("market_data") or {}
-                updated = data.get("last_updated") or md.get("last_updated")
+                snapshots, meta = responses[1]
+                data = snapshots.get(base)
+                if data is None:
+                    raise ValueError("CoinGecko did not return this asset")
+                updated = data.get("last_updated")
                 observed = _parse_timestamp(updated) if updated else 0
                 fresh = 0 < now - observed <= 3600
-                status_updates = []
-                for update in (data.get("status_updates") or [])[:20]:
-                    created = update.get("created_at")
-                    if not created: continue
-                    created_ms = int(_parse_timestamp(created) * 1000)
-                    label, score = _sentiment(update.get("description") or "")
-                    status_updates.append({"published_at": created_ms, "category": update.get("category"), "score": score, "sentiment": label})
-                result["fundamentals"] = {"available": fresh, "fresh": fresh, "source": "CoinGecko", "observed_at": int(observed * 1000) if observed else None, "market_cap_rank": data.get("market_cap_rank"), "categories": data.get("categories") or [], "project_has_homepage": bool((data.get("links") or {}).get("homepage", [None])[0]), "repository_count": sum(bool(items) for items in ((data.get("links") or {}).get("repos_url") or {}).values()), "status_updates": status_updates, "market_cap_usd": (md.get("market_cap") or {}).get("usd"), "volume_24h_usd": (md.get("total_volume") or {}).get("usd"), "volume_to_market_cap": ((md.get("total_volume") or {}).get("usd", 0) / (md.get("market_cap") or {}).get("usd", 1)) if (md.get("market_cap") or {}).get("usd") else None, "price_change_24h_pct": md.get("price_change_percentage_24h"), "price_change_7d_pct": md.get("price_change_percentage_7d"), "circulating_supply": md.get("circulating_supply"), "total_supply": md.get("total_supply"), "max_supply": md.get("max_supply"), "ath_change_pct": md.get("ath_change_percentage", {}).get("usd")}
-            except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError) as exc:
+                market_cap = data.get("market_cap")
+                volume = data.get("total_volume")
+                result["fundamentals"] = {"available": fresh, "fresh": fresh, "source": "CoinGecko", "cached": meta.get("cached", False), "stale": meta.get("stale", False), "observed_at": int(observed * 1000) if observed else None, "market_cap_rank": data.get("market_cap_rank"), "categories": [], "project_has_homepage": None, "repository_count": None, "status_updates": [], "market_cap_usd": market_cap, "volume_24h_usd": volume, "volume_to_market_cap": volume / market_cap if market_cap else None, "price_change_24h_pct": data.get("price_change_percentage_24h"), "price_change_7d_pct": data.get("price_change_percentage_7d"), "circulating_supply": data.get("circulating_supply"), "total_supply": data.get("total_supply"), "max_supply": data.get("max_supply"), "ath_change_pct": data.get("ath_change_percentage")}
+            except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError, coingecko.CoinGeckoError) as exc:
                 result["fundamentals"]["reason"] = type(exc).__name__
+        elif len(responses) > 1 and isinstance(responses[1], Exception):
+            result["fundamentals"]["reason"] = type(responses[1]).__name__
         _cache[symbol] = (now, result)
         return dict(result)
     except (httpx.HTTPError, ET.ParseError, ValueError, TypeError, KeyError) as exc:
@@ -108,28 +103,40 @@ async def fetch_intelligence(symbol: str) -> dict:
 
 
 def apply_filters(signal: dict, intelligence: dict, news_enabled: bool, fundamentals_enabled: bool) -> dict:
-    """Conservative veto-only integration; never upgrades a signal."""
+    """Apply common veto-only filters; enabled filters fail closed without fresh data."""
     out = dict(signal)
     details = {"news_enabled": bool(news_enabled), "fundamentals_enabled": bool(fundamentals_enabled), "news": intelligence.get("news", {}), "fundamentals": intelligence.get("fundamentals", {}), "applied": []}
     side = out.get("signal")
     news = details["news"]
     fundamentals = details["fundamentals"]
-    if side in ("LONG", "SHORT") and news_enabled and news.get("available") and news.get("fresh"):
-        score = news.get("score")
-        if isinstance(score, (int, float)) and ((side == "LONG" and score <= -0.5) or (side == "SHORT" and score >= 0.5)):
-            out.update(signal="HOLD", reason=f"News sentiment veto: {news.get('sentiment')} ({score})")
-            details["applied"].append("news_veto")
-    if out.get("signal") in ("LONG", "SHORT") and fundamentals_enabled and fundamentals.get("available") and fundamentals.get("fresh"):
+    if side in ("LONG", "SHORT") and news_enabled:
+        if not (news.get("available") and news.get("fresh")):
+            out.update(signal="HOLD", reason="News filter blocked entry: source data unavailable or stale")
+            details["applied"].append("news_unavailable")
+        else:
+            score = news.get("score")
+            if not isinstance(score, (int, float)):
+                out.update(signal="HOLD", reason="News filter blocked entry: sentiment score unavailable")
+                details["applied"].append("news_unavailable")
+            elif (side == "LONG" and score <= -0.5) or (side == "SHORT" and score >= 0.5):
+                out.update(signal="HOLD", reason=f"News sentiment veto: {news.get('sentiment')} ({score})")
+                details["applied"].append("news_veto")
+    if out.get("signal") in ("LONG", "SHORT") and fundamentals_enabled:
         change = fundamentals.get("price_change_24h_pct")
-        updates = fundamentals.get("status_updates") or []
-        adverse_update = any(item.get("sentiment") == "negative" for item in updates if item.get("published_at", 0) >= int(time.time() * 1000) - 7 * 86400_000)
         volume_ratio = fundamentals.get("volume_to_market_cap")
-        weak_market_activity = isinstance(volume_ratio, (int, float)) and volume_ratio < 0.005
-        extreme_move = isinstance(change, (int, float)) and ((out["signal"] == "LONG" and change <= -15) or (out["signal"] == "SHORT" and change >= 15))
-        if extreme_move or adverse_update or weak_market_activity:
-            reason = "recent adverse project update" if adverse_update else "thin 24h market activity" if weak_market_activity else f"24h move {change:.1f}%"
-            out.update(signal="HOLD", reason=f"Fundamental veto: {reason}")
-            details["applied"].append("fundamental_veto")
+        if not (fundamentals.get("available") and fundamentals.get("fresh") and
+                isinstance(change, (int, float)) and isinstance(volume_ratio, (int, float))):
+            out.update(signal="HOLD", reason="Fundamental filter blocked entry: source data unavailable or stale")
+            details["applied"].append("fundamentals_unavailable")
+        else:
+            updates = fundamentals.get("status_updates") or []
+            adverse_update = any(item.get("sentiment") == "negative" for item in updates if item.get("published_at", 0) >= int(time.time() * 1000) - 7 * 86400_000)
+            weak_market_activity = volume_ratio < 0.005
+            extreme_move = (out["signal"] == "LONG" and change <= -15) or (out["signal"] == "SHORT" and change >= 15)
+            if extreme_move or adverse_update or weak_market_activity:
+                reason = "recent adverse project update" if adverse_update else "thin 24h market activity" if weak_market_activity else f"24h move {change:.1f}%"
+                out.update(signal="HOLD", reason=f"Fundamental veto: {reason}")
+                details["applied"].append("fundamental_veto")
     details["shadow_signal"] = out.get("signal")
     out["intelligence"] = details
     return out

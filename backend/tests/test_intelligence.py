@@ -7,10 +7,13 @@ def test_news_sentiment_classifies_positive_negative_and_neutral():
     assert _sentiment('market update today')[0] == 'neutral'
 
 
-def test_filters_only_veto_when_fresh_and_enabled():
+def test_enabled_filters_fail_closed_when_source_data_is_missing_or_stale():
     base = {'signal': 'LONG', 'score': 82, 'reason': 'SMC setup'}
     stale = {'news': {'available': True, 'fresh': False, 'score': -1, 'sentiment': 'negative'}, 'fundamentals': {'available': False}}
-    assert apply_filters(base, stale, True, True)['signal'] == 'LONG'
+    blocked = apply_filters(base, stale, True, True)
+    assert blocked['signal'] == 'HOLD'
+    assert blocked['intelligence']['applied'] == ['news_unavailable']
+    assert 'unavailable or stale' in blocked['reason']
     fresh = {'news': {'available': True, 'fresh': True, 'score': -0.8, 'sentiment': 'negative'}, 'fundamentals': {'available': False}}
     filtered = apply_filters(base, fresh, True, False)
     assert filtered['signal'] == 'HOLD'
@@ -30,9 +33,29 @@ def test_shadow_filter_never_changes_the_execution_signal():
 def test_fundamentals_veto_requires_fresh_available_data():
     base = {'signal': 'LONG'}
     unavailable = {'news': {}, 'fundamentals': {'available': False, 'fresh': False, 'price_change_24h_pct': -30}}
-    assert apply_filters(base, unavailable, False, True)['signal'] == 'LONG'
+    unavailable_result = apply_filters(base, unavailable, False, True)
+    assert unavailable_result['signal'] == 'HOLD'
+    assert unavailable_result['intelligence']['applied'] == ['fundamentals_unavailable']
     current = {'news': {}, 'fundamentals': {'available': True, 'fresh': True, 'price_change_24h_pct': -16}}
     assert apply_filters(base, current, False, True)['signal'] == 'HOLD'
+
+
+def test_same_market_snapshot_and_config_produce_identical_decisions_for_each_mode():
+    candidate = {'signal': 'LONG', 'price': 100, 'score': 83}
+    snapshot = {
+        'news': {'available': True, 'fresh': True, 'score': 0.1, 'sentiment': 'neutral'},
+        'fundamentals': {'available': True, 'fresh': True, 'price_change_24h_pct': 2.0, 'volume_to_market_cap': 0.1},
+    }
+    decisions = [apply_filters(candidate, snapshot, True, True) for _mode in ('PAPER', 'DEMO', 'LIVE')]
+    assert [item['signal'] for item in decisions] == ['LONG', 'LONG', 'LONG']
+    assert [item['intelligence']['applied'] for item in decisions] == [[], [], []]
+    assert [item['price'] for item in decisions] == [100, 100, 100]
+
+
+def test_news_filter_blocks_both_directions_with_counter_directional_sentiment():
+    snapshot = {'news': {'available': True, 'fresh': True, 'score': 0.8, 'sentiment': 'positive'}, 'fundamentals': {}}
+    assert apply_filters({'signal': 'SHORT'}, snapshot, True, False)['signal'] == 'HOLD'
+    assert apply_filters({'signal': 'LONG'}, {'news': {}, 'fundamentals': {}}, False, False)['signal'] == 'LONG'
 
 
 def test_point_in_time_record_rejects_future_observations_and_news():

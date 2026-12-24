@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     bingx_live_api_key: SecretStr = SecretStr("")
     bingx_live_secret_key: SecretStr = SecretStr("")
     enable_live_trading: bool = False
+    coingecko_api_key: SecretStr = SecretStr("")
     admin_username: SecretStr = SecretStr("")
     admin_password: SecretStr = SecretStr("")
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"

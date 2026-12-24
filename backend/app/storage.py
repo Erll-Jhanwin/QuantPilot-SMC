@@ -214,6 +214,10 @@ def init_db() -> None:
                 exit_context TEXT NOT NULL, analysis TEXT NOT NULL, created_at TEXT NOT NULL
             )""")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_learning_records_created ON learning_records (created_at DESC)")
+            cur.execute("""CREATE TABLE IF NOT EXISTS intelligence_decisions (
+                symbol TEXT NOT NULL, candle_time BIGINT NOT NULL, decision_ms BIGINT NOT NULL,
+                payload TEXT NOT NULL, PRIMARY KEY(symbol,candle_time))""")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_intelligence_decision_time ON intelligence_decisions (decision_ms)")
             cur.execute(
                 """CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
@@ -265,6 +269,10 @@ def init_db() -> None:
             regime TEXT NOT NULL, pattern_key TEXT NOT NULL, entry_context TEXT NOT NULL,
             exit_context TEXT NOT NULL, analysis TEXT NOT NULL, created_at TEXT NOT NULL)""")
         c.execute("CREATE INDEX IF NOT EXISTS idx_learning_records_created ON learning_records (created_at DESC)")
+        c.execute("""CREATE TABLE IF NOT EXISTS intelligence_decisions (
+            symbol TEXT NOT NULL, candle_time INTEGER NOT NULL, decision_ms INTEGER NOT NULL,
+            payload TEXT NOT NULL, PRIMARY KEY(symbol,candle_time))""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_intelligence_decision_time ON intelligence_decisions (decision_ms)")
     _run_sqlite(target, _init_sqlite)
 
 
@@ -493,6 +501,45 @@ def get_bot_events(limit: int = 250) -> list[dict]:
             except json.JSONDecodeError: row["details"] = {}
         return rows
     return _run_sqlite(target, _query_sqlite)
+
+
+def record_intelligence_decision(record: dict) -> bool:
+    """Persist one immutable closed-candle snapshot for point-in-time replay."""
+    symbol, candle_time = record.get("symbol"), record.get("candle_time")
+    if not symbol or candle_time is None:
+        return False
+    payload = json.dumps(record, separators=(",", ":"), default=str)
+    backend, target = _resolve_backend()
+    if backend == "postgres":
+        def _insert(cur):
+            cur.execute("INSERT INTO intelligence_decisions(symbol,candle_time,decision_ms,payload) VALUES(%s,%s,%s,%s) ON CONFLICT(symbol,candle_time) DO NOTHING RETURNING symbol", (symbol, int(candle_time), int(record.get("decision_ms", 0)), payload))
+            return cur.fetchone() is not None
+        return _run_pg(_insert)
+    def _insert_sqlite(c):
+        cur = c.execute("INSERT OR IGNORE INTO intelligence_decisions(symbol,candle_time,decision_ms,payload) VALUES(?,?,?,?)", (symbol, int(candle_time), int(record.get("decision_ms", 0)), payload))
+        return cur.rowcount == 1
+    return _run_sqlite(target, _insert_sqlite)
+
+
+def get_intelligence_decisions(limit: int = 200000) -> list[dict]:
+    bounded = max(1, min(int(limit), 500000))
+    backend, target = _resolve_backend()
+    if backend == "postgres":
+        def _query(cur):
+            cur.execute("SELECT payload FROM intelligence_decisions ORDER BY decision_ms ASC LIMIT %s", (bounded,))
+            return [json.loads(row["payload"]) for row in cur.fetchall()]
+        return _run_pg(_query)
+    def _query_sqlite(c):
+        rows = c.execute("SELECT payload FROM intelligence_decisions ORDER BY decision_ms ASC LIMIT ?", (bounded,)).fetchall()
+        return [json.loads(row[0]) for row in rows]
+    return _run_sqlite(target, _query_sqlite)
+
+
+def count_intelligence_decisions() -> int:
+    backend, target = _resolve_backend()
+    if backend == "postgres":
+        return _run_pg(lambda cur: (cur.execute("SELECT COUNT(*) AS total FROM intelligence_decisions"), cur.fetchone()["total"])[1])
+    return _run_sqlite(target, lambda c: int(c.execute("SELECT COUNT(*) FROM intelligence_decisions").fetchone()[0]))
 
 
 def reserve_strategy_entry(environment: str, symbol: str, candle_key: str) -> bool:

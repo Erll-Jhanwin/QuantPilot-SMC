@@ -26,6 +26,16 @@ def test_persistent_order_claims_are_atomic_and_environment_scoped(tmp_path, mon
     assert storage.reserve_exchange_order("LIVE", "same-order-id") is True
 
 
+def test_intelligence_archive_is_deduplicated_and_persistent(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "DB_PATH", str(tmp_path / "intelligence.db"))
+    storage.init_db()
+    record = {"symbol": "BTC-USDT", "candle_time": 123, "decision_ms": 456, "point_in_time_valid": True}
+    assert storage.record_intelligence_decision(record) is True
+    assert storage.record_intelligence_decision({**record, "decision_ms": 789}) is False
+    assert storage.count_intelligence_decisions() == 1
+    assert storage.get_intelligence_decisions() == [record]
+
+
 def test_resolve_backend_normalizes_postgres_schemes(monkeypatch):
     monkeypatch.setattr(storage, "DB_PATH", storage._INITIAL_DB_PATH)
     monkeypatch.setattr(storage, "DATABASE_URL", "postgres://user:pass@aws-1-ap-southeast-1.pooler.supabase.com:5432/postgres")

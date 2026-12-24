@@ -134,7 +134,7 @@ npm run dev
 
 
 
-The frontend never receives these values. The backend returns an error for all dashboard API access without a valid login. Session records survive backend restarts and are revoked when you log out. For HTTPS deployments, set `APP_ENV=production` so the session cookie uses the Secure and cross-site cookie settings; update `CORS_ORIGINS` to the exact frontend origin.
+The frontend never receives these values. The backend returns an error for all dashboard API access without a valid login. Session records survive backend restarts and are revoked when you log out. The frontend uses the current site for API and WebSocket requests by default, so production deployments on one origin need no API URL override. If the frontend and backend use separate origins, set the frontend build variable `VITE_API_URL` to the backend origin and set backend `CORS_ORIGINS` to the exact frontend origin. For HTTPS deployments, set `APP_ENV=production` so the session cookie uses the Secure and cross-site cookie settings.
 
 If you already have a `backend/.env` file, change `MAX_OPEN_POSITIONS` to `5` and restart the backend. The app also upgrades an older saved dashboard limit to five on startup.
 
@@ -164,6 +164,12 @@ The bot is paper-only by default. Do not set exchange credentials unless you are
 ## Backtesting and limitations
 
 The backtest is a historical approximation, not an exchange fill simulator. The current backtest uses a single 5M series for SMC signal replay and should not be treated as identical to the live 1H/15M/5M filter. It currently does not fully model funding, order-book slippage, partial fills, liquidation, exchange-specific contract quantity precision, and all intrabar sequencing ambiguity. A same-candle stop/target collision is handled conservatively by checking stop first. The last open position is not force-closed at the end of the test.
+
+## News and token fundamentals
+
+The Paper scanner can archive timestamped CoinDesk RSS sentiment and CoinGecko market/project snapshots alongside each closed 5M decision. Set `COINGECKO_API_KEY` to a CoinGecko Demo API key for fundamentals; without it, news remains available and fundamentals fail closed as unavailable. Settings exposes independent Paper shadow switches; they never modify executed trades. Missing, stale, or future-dated data cannot affect a shadow decision. Both filters are hard-disabled for Demo and Live. `GET /api/intelligence` reports configuration and archive size, `GET /api/intelligence/shadow` reports Paper shadow outcomes, and `POST /api/intelligence/replay` compares baseline, news-only, fundamentals-only, and combined variants from the point-in-time archive. Replay checks publication and observation timestamps again and resolves hypothetical exits from later archived candles with stop-first collision handling.
+
+Replay requires at least 30 days and 100 closed trades in both baseline and combined variants before its explicit screening criteria can pass. That result remains a review gate and does not enable Live filters. The replay uses the strategy's saved entry/stop/target levels, fees, risk/leverage sizing, open-position cap, daily trade cap, and daily loss block. It does not model funding, slippage, liquidation, or the exchange's complete intrabar execution behavior. Stop-loss exits are reported only as a false-signal proxy. Fresh archives begin when Paper scans run; current external data is never backfilled into earlier decisions.
 
 Before relying on results:
 

@@ -1,4 +1,4 @@
-import asyncio, hashlib, hmac, json, logging, math, secrets, traceback
+import asyncio, hashlib, hmac, json, logging, math, secrets, time, traceback
 from datetime import datetime, timezone, date
 from contextlib import asynccontextmanager
 from typing import Literal
@@ -15,6 +15,7 @@ from .backtest import run_backtest
 from . import learning
 from . import learning_shadow
 from . import exchange_learning
+from . import intelligence
 from .vst import vst, live, BingXAPIError
 
 BOT_ENVIRONMENTS=('PAPER','DEMO','LIVE')
@@ -738,7 +739,38 @@ async def cycle(active_mode:str|None=None,allow_trading:bool=True):
             try:paper_threshold=int(storage.get_setting('paper_signal_threshold',settings.min_signal_score))
             except Exception:paper_threshold=int(settings.min_signal_score)
             strategy_threshold=paper_threshold if active_mode=='PAPER' else int(settings.min_signal_score)
-            signal=analyze_smc(df_1h,df_15m,df_5m,strategy_threshold,risk['risk_reward'],market_context); state['signals'][symbol]=signal
+            signal=analyze_smc(df_1h,df_15m,df_5m,strategy_threshold,risk['risk_reward'],market_context)
+            try:
+                external = await intelligence.fetch_intelligence(symbol)
+                # Filters remain hard-disabled for Demo/Live pending validation.
+                news_on = active_mode == 'PAPER' and bool(storage.get_setting('news_filter_enabled', False))
+                fundamentals_on = active_mode == 'PAPER' and bool(storage.get_setting('fundamentals_filter_enabled', False))
+                baseline_signal = dict(signal)
+                # Intelligence is counterfactual only. The established strategy signal
+                # continues unchanged into Paper/Demo/Live execution.
+                signal = intelligence.shadow_decision(baseline_signal, external, news_on, fundamentals_on)
+                shadow_side = signal['intelligence']['shadow_signal']
+                if active_mode == 'PAPER':
+                    decision_ms = int(time.time() * 1000)
+                    closed_bar = df_5m.iloc[-2]
+                    intel_record = {**external, 'observed_at': external.get('observed_at')}
+                    archive_row = {'symbol':symbol,'candle_time':int(closed_bar.time),'decision_ms':decision_ms,
+                        'high':float(closed_bar.high),'low':float(closed_bar.low),'close':float(closed_bar.close),
+                        'baseline':baseline_signal,'intelligence':intel_record,
+                        'point_in_time_valid':intelligence.point_in_time_record(intel_record,decision_ms)}
+                    recorded = storage.record_intelligence_decision(archive_row)
+                    if recorded:
+                        storage.log_bot_event('PAPER','INTELLIGENCE_SHADOW','Point-in-time news and fundamentals decision archived.',symbol,{
+                            'candle_time':int(closed_bar.time),'decision_ms':decision_ms,
+                            'baseline_signal':baseline_signal.get('signal'),'filtered_signal':shadow_side,
+                            'score':baseline_signal.get('score'),'confidence':baseline_signal.get('confidence_label'),
+                            'news':signal['intelligence']['news'],'fundamentals':signal['intelligence']['fundamentals'],
+                            'applied':signal['intelligence']['applied'],'hypothetical_outcome':'PENDING'})
+            except Exception as exc:
+                # External data cannot interrupt the existing strategy or order path.
+                logger.exception('Intelligence evaluation failed symbol=%s',symbol)
+                signal['intelligence']={'available':False,'error':type(exc).__name__,'applied':[]}
+            state['signals'][symbol]=signal
             learning_context=learning.build_context(df_5m,signal)
             if signal.get('price'): prices[symbol]=signal['price']
             if bot_active:
@@ -1193,7 +1225,64 @@ async def trades(limit:int=500):
 @app.get('/api/equity')
 async def equity(): return storage.get_equity(500) if state['mode']=='PAPER' else (await exchange_snapshot(state['mode']))['equity_history']
 @app.get('/api/strategy')
-async def strategy(): return {"signals":state['signals'],"timeframes":{"trend":"1h","setup":"15m","entry":"5m"},"definitions":{"trend":"1H EMA 50/200 and price alignment","liquidity":"5M swing liquidity sweep","structure":"5M market structure shift / BOS","displacement":"ATR-scaled directional candle","fvg":"Three-candle fair value gap retest","order_block":"Recent opposing candle proxy","supply_demand":"Fresh 15M impulse-origin zone with at most one retest","order_flow":"Fresh 5m trade delta blended with top-20 book imbalance","sentiment":"Funding crowding, open-interest change, and daily Alternative.me Fear & Greed Index","fundamental":"Perpetual funding/open-interest context only; token, on-chain, news, and event feeds are not configured"},"threshold":int(storage.get_setting('paper_signal_threshold',settings.min_signal_score)) if state['mode']=='PAPER' else settings.min_signal_score}
+async def strategy(): return {"signals":state['signals'],"timeframes":{"trend":"1h","setup":"15m","entry":"5m"},"definitions":{"trend":"1H EMA 50/200 and price alignment","liquidity":"5M swing liquidity sweep","structure":"5M market structure shift / BOS","displacement":"ATR-scaled directional candle","fvg":"Three-candle fair value gap retest","order_block":"Recent opposing candle proxy","supply_demand":"Fresh 15M impulse-origin zone with at most one retest","order_flow":"Fresh 5m trade delta blended with top-20 book imbalance","sentiment":"Funding crowding, open-interest change, Fear & Greed, plus separately configured timestamped news shadow analysis","fundamental":"Perpetual funding/open-interest and CoinGecko token/project market metrics in the point-in-time Paper shadow archive"},"threshold":int(storage.get_setting('paper_signal_threshold',settings.min_signal_score)) if state['mode']=='PAPER' else settings.min_signal_score}
+
+class IntelligenceSettings(BaseModel):
+    news_enabled: bool | None = None
+    fundamentals_enabled: bool | None = None
+
+@app.get('/api/intelligence')
+async def intelligence_status():
+    archive_count=storage.count_intelligence_decisions()
+    return {'news_enabled':bool(storage.get_setting('news_filter_enabled',False)),
+            'fundamentals_enabled':bool(storage.get_setting('fundamentals_filter_enabled',False)),
+            'live_enabled':False,'validation':'NOT_VALIDATED',
+            'sources':{'news':'CoinDesk RSS','fundamentals':'CoinGecko API','coingecko_api_key_configured':bool(settings.coingecko_api_key.get_secret_value().strip())},
+            'shadow_events':'PAPER INTELLIGENCE_SHADOW bot events',
+            'archive':{'records':archive_count},
+            'replay':{'status':'AVAILABLE' if archive_count else 'INSUFFICIENT_ARCHIVED_DATA','message':'Replay uses only point-in-time snapshots collected by Paper scans.'}}
+
+@app.put('/api/intelligence')
+async def update_intelligence(body:IntelligenceSettings):
+    if body.news_enabled is not None: storage.set_setting('news_filter_enabled',body.news_enabled)
+    if body.fundamentals_enabled is not None: storage.set_setting('fundamentals_filter_enabled',body.fundamentals_enabled)
+    return await intelligence_status()
+
+@app.get('/api/intelligence/shadow')
+async def intelligence_shadow(limit:int=250):
+    events=storage.get_bot_events(max(1,min(limit,1000)))
+    archive=storage.get_intelligence_decisions(500000)
+    report=intelligence.replay(archive,True,True,
+        risk['taker_fee_rate'],risk['risk_per_trade'],risk['leverage'],settings.starting_balance,
+        risk['max_open_positions'],risk['max_trades_per_day'],risk['daily_loss_limit'])
+    outcome_index={}
+    for variant,metrics in report['variants'].items():
+        for trade in metrics.get('trades',[]):
+            outcome_index[(trade.get('symbol'),trade.get('opened_at'),variant)]={
+                'status':'CLOSED','reason':trade.get('reason'),'net_pnl':trade.get('net_pnl'),
+                'closed_at':trade.get('closed_at')}
+    shadow_events=[]
+    for event in events:
+        if event.get('category')!='INTELLIGENCE_SHADOW': continue
+        detail=event.get('details') or {}
+        candle=detail.get('candle_time')
+        outcomes={variant:outcome_index.get((event.get('symbol'),candle,variant),{'status':'NOT_ENTERED_OR_STILL_OPEN'})
+                  for variant in ('baseline','news','fundamentals','combined')}
+        shadow_events.append({**event,'details':{**detail,'hypothetical_outcomes':outcomes}})
+    for metrics in report['variants'].values():
+        metrics.pop('trades',None)
+    return {'events':shadow_events,
+            'metrics_status':report['status'],'performance':report,
+            'message':'Hypothetical outcomes are resolved from subsequent archived closed candles; open positions at the archive boundary remain unscored.'}
+
+@app.post('/api/intelligence/replay')
+async def intelligence_replay(news_enabled:bool=True,fundamentals_enabled:bool=True):
+    archive=storage.get_intelligence_decisions(500000)
+    report=intelligence.replay(archive,news_enabled,fundamentals_enabled,
+        risk['taker_fee_rate'],risk['risk_per_trade'],risk['leverage'],settings.starting_balance,
+        risk['max_open_positions'],risk['max_trades_per_day'],risk['daily_loss_limit'])
+    for metrics in report['variants'].values(): metrics.pop('trades',None)
+    return report
 @app.get('/api/risk')
 async def get_risk():
     if state['mode'] in {'DEMO','LIVE'}:
